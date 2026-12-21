@@ -13,5 +13,6 @@ pub mod keys;
 pub mod layout;
 pub mod model;
 pub mod pty;
+pub mod recovery;
 pub mod term;
 pub mod ui;

@@ -229,6 +229,26 @@ impl FileView {
         }
     }
 
+    /// Puts recovered text in the buffer, marked as unsaved.
+    pub fn recover(&mut self, text: &str) {
+        let buf = TextBuf::from_bytes(text.as_bytes()).unwrap_or_else(TextBuf::empty);
+        if !matches!(self.content, Content::Text(_)) {
+            self.set_content(Load::Text(TextBuf::empty()));
+        }
+        if let Content::Text(t) = &mut self.content {
+            t.ed.reload(buf);
+            t.ed.mark_modified();
+            t.hl.borrow_mut().invalidate(0);
+        }
+    }
+
+    /// The buffer's bytes, when it has unsaved edits.
+    pub fn unsaved(&self) -> Option<Vec<u8>> {
+        self.editor()
+            .filter(|e| e.modified())
+            .map(|e| e.buf.to_bytes())
+    }
+
     /// `:e!`: drop the edits and load the file as it is now.
     pub fn reload(&mut self) -> Result<(), String> {
         let (load, hash) = buffer::load(&self.path)

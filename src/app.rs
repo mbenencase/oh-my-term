@@ -20,6 +20,7 @@ use crate::keys::{Command, Content, Focus, Route, Router, describe};
 use crate::layout;
 use crate::model::{ClaudeTab, Model, Tab, TabId, TabKind, TabStatus, basename};
 use crate::pty::{Pty, PtyEvent, Spec, process_cwd, process_name, session_jobs, which};
+use crate::recovery;
 use crate::term::Screen;
 use crate::ui;
 
@@ -56,6 +57,7 @@ pub enum Pending {
     CloseTab(TabId),
     Quit,
     CloseWorkspace(usize),
+    Recover(TabId),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -101,6 +103,9 @@ pub struct App {
     /// The unnamed register, shared by every file tab.
     register: Register,
     ticks: u64,
+    recovery_dir: PathBuf,
+    /// File tabs whose recovery question is still to be asked.
+    to_recover: Vec<TabId>,
 }
 
 /// Appends a line to the file `OMT_TRACE` names, for debugging tests.
@@ -154,6 +159,8 @@ pub fn run() -> Result<()> {
         trees: HashMap::new(),
         register: Register::default(),
         ticks: 0,
+        recovery_dir: recovery::dir(&state_dir),
+        to_recover: vec![],
     };
     let loaded = if lock.is_some() {
         layout::load(&state_dir)
@@ -177,6 +184,9 @@ pub fn run() -> Result<()> {
             app.save_layout();
         }
     }
+
+    app.offer_orphan_recoveries();
+    app.ask_next_recovery();
 
     let backend = CrosstermBackend::new(BufWriter::with_capacity(1 << 16, std::io::stdout()));
     let mut terminal = Terminal::new(backend)?;
@@ -558,7 +568,10 @@ impl App {
             (TabKind::Claude(_), Some(Body::Proc(p))) => {
                 s.running = p.pty.as_mut().is_some_and(|t| t.alive());
             }
-            (TabKind::File(_), Some(Body::File(v))) => s.unsaved = v.modified(),
+            (TabKind::File(path), Some(Body::File(v))) => {
+                s.name = basename(path);
+                s.unsaved = v.modified();
+            }
             _ => {}
         }
         s
@@ -620,7 +633,9 @@ impl App {
                 self.resize_all();
             }
             _ => {
-                // SIGTERM, SIGHUP: nothing can be asked.
+                // SIGTERM, SIGHUP, or the terminal is gone: nothing can be asked. Unsaved
+                // text is kept before anything else touches the terminal.
+                self.write_recoveries();
                 self.quit = true;
             }
         }
@@ -1007,10 +1022,14 @@ impl App {
         match FileView::open(&path) {
             Ok(v) => {
                 let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
-                let id = self.model.add_tab(TabKind::File(path), dir);
+                let id = self.model.add_tab(TabKind::File(path.clone()), dir);
                 self.bodies.insert(id, Body::File(v));
                 self.side_focus = None;
                 self.after_switch();
+                if recovery::read(&self.recovery_dir, &path).is_some() {
+                    self.to_recover.push(id);
+                    self.ask_next_recovery();
+                }
             }
             Err(e) => self.status = Some(e),
         }
@@ -1039,6 +1058,19 @@ impl App {
         };
         match modal {
             Modal::Help => {}
+            Modal::Question {
+                action: Pending::Recover(id),
+                text,
+            } => match k.key {
+                Key::Char('y') => self.answer_recovery(id, true),
+                Key::Char('n') => self.answer_recovery(id, false),
+                _ => {
+                    self.modal = Some(Modal::Question {
+                        action: Pending::Recover(id),
+                        text,
+                    })
+                }
+            },
             Modal::Question { action, .. } => {
                 if k.key == Key::Char('y') {
                     self.confirm(action);
@@ -1096,6 +1128,7 @@ impl App {
             Pending::CloseTab(id) => self.close_tab_now(id),
             Pending::Quit => self.quit = true,
             Pending::CloseWorkspace(i) => self.close_workspace_now(i),
+            Pending::Recover(id) => self.answer_recovery(id, true),
         }
     }
 
@@ -1456,6 +1489,90 @@ impl App {
             }
         };
         self.bodies.insert(id, Body::File(v));
+        if recovery::read(&self.recovery_dir, path).is_some() {
+            self.to_recover.push(id);
+        }
+    }
+
+    /// Opens a file tab, in the active workspace, for each recovery file whose path no tab
+    /// holds; a path with no file behind it opens as an empty buffer.
+    fn offer_orphan_recoveries(&mut self) {
+        for r in recovery::list(&self.recovery_dir) {
+            let held = self
+                .model
+                .workspaces
+                .iter()
+                .flat_map(|w| w.tabs.iter())
+                .any(|t| t.kind == TabKind::File(r.path.clone()));
+            if held {
+                continue;
+            }
+            let v = FileView::open(&r.path).unwrap_or_else(|_| FileView::missing(&r.path));
+            let dir = r.path.parent().map(Path::to_path_buf).unwrap_or_default();
+            let id = self.model.add_tab(TabKind::File(r.path.clone()), dir);
+            self.bodies.insert(id, Body::File(v));
+            self.to_recover.push(id);
+        }
+    }
+
+    /// Asks about the next file tab that has a recovery file, showing that tab.
+    fn ask_next_recovery(&mut self) {
+        while self.modal.is_none() && !self.to_recover.is_empty() {
+            let id = self.to_recover.remove(0);
+            let Some(Tab {
+                kind: TabKind::File(path),
+                ..
+            }) = self.model.tab(id).cloned()
+            else {
+                continue;
+            };
+            let Some(r) = recovery::read(&self.recovery_dir, &path) else {
+                continue;
+            };
+            self.model.show_tab(id);
+            self.side_focus = None;
+            self.on_shown();
+            self.modal = Some(Modal::Question {
+                text: format!(
+                    "Recover unsaved changes to {} from {}? (y/n)",
+                    basename(&path),
+                    r.saved_at
+                ),
+                action: Pending::Recover(id),
+            });
+        }
+    }
+
+    fn answer_recovery(&mut self, id: TabId, yes: bool) {
+        if let Some(Tab {
+            kind: TabKind::File(path),
+            ..
+        }) = self.model.tab(id).cloned()
+        {
+            if yes
+                && let Some(r) = recovery::read(&self.recovery_dir, &path)
+                && let Some(Body::File(v)) = self.bodies.get_mut(&id)
+            {
+                v.recover(&r.content);
+            }
+            recovery::remove(&self.recovery_dir, &path);
+        }
+        self.dirty = true;
+        self.save_layout();
+        self.ask_next_recovery();
+    }
+
+    /// Keeps the unsaved text of every file tab in a recovery file.
+    fn write_recoveries(&mut self) {
+        let at = recovery::now();
+        for body in self.bodies.values() {
+            if let Body::File(v) = body
+                && let Some(bytes) = v.unsaved()
+            {
+                let text = String::from_utf8_lossy(&bytes);
+                let _ = recovery::write(&self.recovery_dir, &v.path, &text, &at);
+            }
+        }
     }
 
     fn shutdown(&mut self) {
