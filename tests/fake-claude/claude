@@ -1,0 +1,71 @@
+#!/usr/bin/env python3
+"""A stand-in for Claude Code in tests. It records how it was started, runs the hooks it was
+given with --settings exactly as Claude Code would (exec form: command + args, JSON on stdin),
+and reacts to lines typed into its terminal:
+
+  prompt | perm <tool> [agent] | post <tool> [agent] | pre <tool> | stop | clear | compact |
+  note <type> | other-session-stop | quit
+"""
+import json, os, subprocess, sys, uuid
+
+args = sys.argv[1:]
+log = os.environ.get("FAKE_CLAUDE_LOG")
+if log:
+    with open(log, "a") as f:
+        f.write(json.dumps({"argv": args, "OMT_TAB": os.environ.get("OMT_TAB"),
+                            "cwd": os.getcwd()}) + "\n")
+
+def opt(name):
+    return args[args.index(name) + 1] if name in args else None
+
+settings = json.loads(opt("--settings") or "{}")
+session = opt("--session-id") or opt("--resume") or str(uuid.uuid4())
+source = "resume" if opt("--resume") else "startup"
+
+fail = os.environ.get("FAKE_CLAUDE_FAIL_RESUME")
+if opt("--resume") and fail and os.path.exists(fail):
+    print("No conversation found with session ID: " + session, flush=True)
+    sys.exit(1)
+
+def fire(event, **fields):
+    payload = {"session_id": session, "hook_event_name": event, "cwd": os.getcwd(), **fields}
+    for group in settings.get("hooks", {}).get(event, []):
+        for h in group.get("hooks", []):
+            cmd = [h["command"]] + h.get("args", []) if "args" in h else ["sh", "-c", h["command"]]
+            subprocess.run(cmd, input=json.dumps(payload).encode(), timeout=h.get("timeout", 60))
+
+fire("SessionStart", source=source)
+print("fake claude ready " + session, flush=True)
+for line in sys.stdin:
+    w = line.split()
+    if not w:
+        continue
+    c = w[0]
+    agent = {"agent_id": w[2]} if len(w) > 2 else {}
+    if c == "prompt":
+        fire("UserPromptSubmit", prompt="hi")
+    elif c == "perm":
+        fire("PermissionRequest", tool_name=w[1], **agent)
+    elif c == "pre":
+        fire("PreToolUse", tool_name=w[1], **agent)
+    elif c == "post":
+        fire("PostToolUse", tool_name=w[1], **agent)
+    elif c == "stop":
+        fire("Stop")
+    elif c == "note":
+        fire("Notification", notification_type=w[1])
+    elif c == "compact":
+        fire("SessionStart", source="compact")
+    elif c == "other-session-stop":
+        real, session = session, "someone-else"
+        fire("Stop")
+        session = real
+    elif c == "clear":
+        fire("SessionEnd", reason="clear")
+        session = str(uuid.uuid4())
+        fire("SessionStart", source="clear")
+        print("cleared " + session, flush=True)
+    elif c == "quit":
+        fire("SessionEnd", reason="prompt_input_exit")
+        break
+    print("ok " + c, flush=True)

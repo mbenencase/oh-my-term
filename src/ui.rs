@@ -258,10 +258,14 @@ fn draw_content(f: &mut Frame, app: &App, r: Rect) {
                 && c.state == ClaudeState::Ended
                 && r.height > 0
             {
-                let notice = Rect::new(r.x, r.y + r.height - 1, r.width, 1);
+                let text = crate::claude::ended_notice(c);
+                let w = r.width.max(1) as usize;
+                let rows = (text.chars().count().div_ceil(w) as u16).clamp(1, r.height);
+                let notice = Rect::new(r.x, r.y + r.height - rows, r.width, rows);
                 f.render_widget(Clear, notice);
                 f.render_widget(
-                    Paragraph::new(crate::claude::ended_notice(c))
+                    Paragraph::new(text)
+                        .wrap(Wrap { trim: false })
                         .style(Style::default().fg(Color::Black).bg(Color::Yellow)),
                     notice,
                 );
