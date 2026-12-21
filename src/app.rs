@@ -1,0 +1,1111 @@
+//! The event loop: keys, process output, Claude events and signals in; frames out.
+
+use std::collections::HashMap;
+use std::io::{BufWriter, Stdout};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use crossbeam_channel::{Receiver, Sender, select, unbounded};
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+
+use crate::claude::{self, Received, Restart};
+use crate::editor::FileView;
+use crate::hostterm;
+use crate::input::{InputEvent, InputParser, Key, KeyEvent};
+use crate::keys::{Command, Content, Focus, Route, Router, describe};
+use crate::model::{ClaudeTab, Model, Tab, TabId, TabKind, TabStatus, basename};
+use crate::pty::{Pty, PtyEvent, Spec, process_cwd, process_name, which};
+use crate::term::Screen;
+use crate::ui;
+
+const FRAME: Duration = Duration::from_millis(16);
+const PTY_BUDGET: Duration = Duration::from_millis(8);
+const TICK: Duration = Duration::from_millis(500);
+
+pub struct Proc {
+    pub pty: Option<Pty>,
+    pub screen: Screen,
+    spawned_at: Instant,
+}
+
+pub enum Body {
+    Proc(Box<Proc>),
+    File(FileView),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SideList {
+    Workspaces,
+    Sessions,
+    Files,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SideFocus {
+    pub list: SideList,
+    pub sel: usize,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Pending {
+    CloseTab(TabId),
+    Quit,
+    CloseWorkspace(usize),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PromptStage {
+    WorkspaceDir,
+    WorkspaceName(PathBuf),
+}
+
+pub enum Modal {
+    Question {
+        text: String,
+        action: Pending,
+    },
+    Prompt {
+        label: String,
+        value: String,
+        error: Option<String>,
+        stage: PromptStage,
+    },
+    Help,
+}
+
+pub struct App {
+    pub model: Model,
+    pub bodies: HashMap<TabId, Body>,
+    pub modal: Option<Modal>,
+    pub side_focus: Option<SideFocus>,
+    pub scroll_mode: bool,
+    router: Router,
+    status: Option<String>,
+    note: Option<String>,
+    titles: HashMap<TabId, String>,
+    size: (u16, u16),
+    pty_tx: Sender<PtyEvent>,
+    socket: Option<claude::Socket>,
+    omt: PathBuf,
+    quit: bool,
+    dirty: bool,
+}
+
+pub fn run() -> Result<()> {
+    let cwd = std::env::current_dir()?;
+    let (pty_tx, pty_rx) = unbounded();
+    let (input_tx, input_rx) = unbounded();
+    let (hook_tx, hook_rx) = unbounded();
+    let (sig_tx, sig_rx) = unbounded();
+
+    let socket = claude::listen(&claude::socket_dir(), hook_tx).ok();
+    hostterm::enter()?;
+    spawn_input(input_tx, sig_tx.clone());
+    spawn_signals(sig_tx)?;
+
+    let mut app = App {
+        model: Model::new(basename(&cwd), cwd.clone()),
+        bodies: HashMap::new(),
+        modal: None,
+        side_focus: None,
+        scroll_mode: false,
+        router: Router::default(),
+        status: None,
+        note: None,
+        titles: HashMap::new(),
+        size: hostterm::size(),
+        pty_tx,
+        socket,
+        omt: claude::own_path(),
+        quit: false,
+        dirty: true,
+    };
+    app.model.sidebar_visible = false;
+    app.new_shell(cwd);
+
+    let backend = CrosstermBackend::new(BufWriter::with_capacity(1 << 16, std::io::stdout()));
+    let mut terminal = Terminal::new(backend)?;
+    let result = app.event_loop(&mut terminal, &input_rx, &pty_rx, &hook_rx, &sig_rx);
+    app.shutdown();
+    drop(terminal);
+    hostterm::restore();
+    result
+}
+
+/// Sent on the signal channel when the host terminal's input ends or fails.
+pub const INPUT_CLOSED: i32 = -1;
+
+fn spawn_input(tx: Sender<InputEvent>, closed: Sender<i32>) {
+    std::thread::Builder::new()
+        .name("input".into())
+        .spawn(move || {
+            let mut parser = InputParser::new();
+            let mut buf = [0u8; 8192];
+            loop {
+                let timeout = if parser.pending() { 25 } else { -1 };
+                let mut pfd = libc::pollfd {
+                    fd: 0,
+                    events: libc::POLLIN,
+                    revents: 0,
+                };
+                let ready = unsafe { libc::poll(&mut pfd, 1, timeout) };
+                if ready == 0 {
+                    for ev in parser.flush() {
+                        if tx.send(ev).is_err() {
+                            return;
+                        }
+                    }
+                    continue;
+                }
+                if ready < 0 {
+                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    let _ = closed.send(INPUT_CLOSED);
+                    return;
+                }
+                let n = unsafe { libc::read(0, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+                if n <= 0 {
+                    if n < 0
+                        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                    {
+                        continue;
+                    }
+                    let _ = closed.send(INPUT_CLOSED);
+                    return;
+                }
+                for ev in parser.feed(&buf[..n as usize]) {
+                    if tx.send(ev).is_err() {
+                        return;
+                    }
+                }
+            }
+        })
+        .expect("input thread");
+}
+
+fn spawn_signals(tx: Sender<i32>) -> Result<()> {
+    use signal_hook::consts::{SIGHUP, SIGTERM, SIGWINCH};
+    let mut signals = signal_hook::iterator::Signals::new([SIGWINCH, SIGTERM, SIGHUP])?;
+    std::thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            for s in signals.forever() {
+                if tx.send(s).is_err() {
+                    return;
+                }
+            }
+        })?;
+    Ok(())
+}
+
+type Term = Terminal<CrosstermBackend<BufWriter<Stdout>>>;
+
+impl App {
+    fn event_loop(
+        &mut self,
+        terminal: &mut Term,
+        input_rx: &Receiver<InputEvent>,
+        pty_rx: &Receiver<PtyEvent>,
+        hook_rx: &Receiver<Received>,
+        sig_rx: &Receiver<i32>,
+    ) -> Result<()> {
+        let mut last_draw = Instant::now() - FRAME;
+        let mut last_tick = Instant::now();
+        loop {
+            while let Ok(s) = sig_rx.try_recv() {
+                self.on_signal(s);
+            }
+            while let Ok(ev) = input_rx.try_recv() {
+                self.on_input(ev);
+            }
+            while let Ok(r) = hook_rx.try_recv() {
+                self.on_hook(r);
+            }
+            let start = Instant::now();
+            while start.elapsed() < PTY_BUDGET {
+                match pty_rx.try_recv() {
+                    Ok(ev) => self.on_pty(ev),
+                    Err(_) => break,
+                }
+            }
+            if last_tick.elapsed() >= TICK {
+                last_tick = Instant::now();
+                self.tick();
+            }
+            if self.quit {
+                return Ok(());
+            }
+            if self.dirty && last_draw.elapsed() >= FRAME {
+                terminal.draw(|f| ui::draw(f, self))?;
+                last_draw = Instant::now();
+                self.dirty = false;
+            }
+            if !pty_rx.is_empty() || !input_rx.is_empty() {
+                continue;
+            }
+            let until_tick = TICK.saturating_sub(last_tick.elapsed());
+            let timeout = if self.dirty {
+                FRAME.saturating_sub(last_draw.elapsed()).min(until_tick)
+            } else {
+                until_tick
+            };
+            select! {
+                recv(input_rx) -> ev => if let Ok(ev) = ev { self.on_input(ev) },
+                recv(pty_rx) -> ev => if let Ok(ev) = ev { self.on_pty(ev) },
+                recv(hook_rx) -> r => if let Ok(r) = r { self.on_hook(r) },
+                recv(sig_rx) -> s => if let Ok(s) = s { self.on_signal(s) },
+                default(timeout) => {}
+            }
+        }
+    }
+
+    // ---- state seen by the ui ----
+
+    pub fn tab_title(&self, tab: &Tab) -> String {
+        match &tab.kind {
+            TabKind::Shell => self
+                .titles
+                .get(&tab.id)
+                .cloned()
+                .unwrap_or_else(|| "shell".into()),
+            TabKind::Claude(_) => "claude".into(),
+            TabKind::File(p) => {
+                let mut name = basename(p);
+                if let Some(Body::File(v)) = self.bodies.get(&tab.id)
+                    && v.modified()
+                {
+                    name.push_str(" [+]");
+                }
+                name
+            }
+        }
+    }
+
+    pub fn status_text(&self) -> String {
+        if self.router.prefix_pending() {
+            return "ctrl+b …".into();
+        }
+        if let Some(s) = &self.status {
+            return s.clone();
+        }
+        if self.scroll_mode
+            && let Some(Body::Proc(p)) = self.visible_body()
+        {
+            let total = p.screen.history();
+            let line = total - p.screen.display_offset();
+            return format!("scroll {line}/{total}");
+        }
+        if let Some(n) = &self.note {
+            return n.clone();
+        }
+        String::new()
+    }
+
+    pub fn tree_lines(&self) -> Vec<String> {
+        vec![]
+    }
+
+    fn visible_body(&self) -> Option<&Body> {
+        self.model.visible_id().and_then(|id| self.bodies.get(&id))
+    }
+
+    fn content_rect(&self) -> ratatui::layout::Rect {
+        ui::areas(self.size.0, self.size.1, self.model.sidebar_visible).content
+    }
+
+    fn focus(&self) -> Focus {
+        if self.modal.is_some() {
+            return Focus::Modal;
+        }
+        if self.side_focus.is_some() {
+            return Focus::Sidebar;
+        }
+        if self.scroll_mode {
+            return Focus::Scroll;
+        }
+        let Some(tab) = self.model.visible() else {
+            return Focus::Content(Content::Empty);
+        };
+        Focus::Content(match (&tab.kind, self.bodies.get(&tab.id)) {
+            (TabKind::File(_), _) => Content::File,
+            (TabKind::Claude(c), _) if c.state == claude::ClaudeState::Ended => Content::Ended,
+            (_, Some(Body::Proc(p))) if p.pty.is_some() => Content::Process,
+            _ => Content::Empty,
+        })
+    }
+
+    // ---- processes ----
+
+    fn spawn(&mut self, id: TabId, spec: &Spec) -> Result<Pty> {
+        let r = self.content_rect();
+        let pty = Pty::spawn(id, spec, r.width, r.height, self.pty_tx.clone())?;
+        Ok(pty)
+    }
+
+    fn socket_path(&self) -> String {
+        self.socket
+            .as_ref()
+            .map(|s| s.path.to_string_lossy().into_owned())
+            .unwrap_or_default()
+    }
+
+    pub fn new_shell(&mut self, cwd: PathBuf) {
+        let id = self.model.add_tab(TabKind::Shell, cwd.clone());
+        let shell = std::env::var("SHELL")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "/bin/sh".into());
+        let spec = Spec {
+            program: shell,
+            args: vec![],
+            cwd,
+            env: vec![("OMT_SOCKET".into(), self.socket_path())],
+        };
+        self.attach_process(id, &spec);
+    }
+
+    fn attach_process(&mut self, id: TabId, spec: &Spec) {
+        let r = self.content_rect();
+        match self.spawn(id, spec) {
+            Ok(pty) => {
+                let screen = match self.bodies.remove(&id) {
+                    Some(Body::Proc(p)) => p.screen,
+                    _ => Screen::new(r.width, r.height),
+                };
+                self.bodies.insert(
+                    id,
+                    Body::Proc(Box::new(Proc {
+                        pty: Some(pty),
+                        screen,
+                        spawned_at: Instant::now(),
+                    })),
+                );
+            }
+            Err(e) => {
+                self.status = Some(format!("{e:#}"));
+                self.bodies.entry(id).or_insert_with(|| {
+                    Body::Proc(Box::new(Proc {
+                        pty: None,
+                        screen: Screen::new(r.width, r.height),
+                        spawned_at: Instant::now(),
+                    }))
+                });
+            }
+        }
+        self.dirty = true;
+    }
+
+    fn new_claude(&mut self) {
+        let Some(claude_bin) = which("claude") else {
+            self.status = Some("claude not found on PATH".into());
+            return;
+        };
+        let cwd = self.model.ws().dir.clone();
+        let session = claude::new_session_id();
+        let id = self.model.add_tab(
+            TabKind::Claude(ClaudeTab::new(session.clone())),
+            cwd.clone(),
+        );
+        let spec = claude::spawn_new(
+            &claude_bin,
+            &self.omt,
+            &session,
+            &cwd,
+            Path::new(&self.socket_path()),
+            id,
+        );
+        self.attach_process(id, &spec);
+        self.on_shown();
+    }
+
+    fn restart_claude(&mut self, id: TabId, fresh: bool) {
+        let Some(claude_bin) = which("claude") else {
+            self.status = Some("claude not found on PATH".into());
+            return;
+        };
+        let socket = self.socket_path();
+        let omt = self.omt.clone();
+        let Some(tab) = self.model.tab_mut(id) else {
+            return;
+        };
+        let cwd = tab.cwd.clone();
+        let TabKind::Claude(c) = &mut tab.kind else {
+            return;
+        };
+        let restart = if fresh {
+            Restart::New
+        } else {
+            claude::restart_for(c)
+        };
+        let spec = match &restart {
+            Restart::Resume(sid) => {
+                claude::spawn_resume(&claude_bin, &omt, sid, &cwd, Path::new(&socket), id)
+            }
+            Restart::New => {
+                c.session_id = claude::new_session_id();
+                claude::spawn_new(
+                    &claude_bin,
+                    &omt,
+                    &c.session_id,
+                    &cwd,
+                    Path::new(&socket),
+                    id,
+                )
+            }
+        };
+        let resuming = matches!(restart, Restart::Resume(_));
+        *c = ClaudeTab {
+            resuming,
+            ..ClaudeTab::new(c.session_id.clone())
+        };
+        c.has_conversation = resuming;
+        self.attach_process(id, &spec);
+        self.save_layout();
+    }
+
+    fn tab_status(&mut self, id: TabId) -> TabStatus {
+        let Some(tab) = self.model.tab(id).cloned() else {
+            return TabStatus::default();
+        };
+        let mut s = TabStatus {
+            name: self.tab_title(&tab),
+            ..Default::default()
+        };
+        match (&tab.kind, self.bodies.get_mut(&id)) {
+            (TabKind::Shell, Some(Body::Proc(p))) => {
+                if let Some(fg) = p.pty.as_ref().and_then(|t| t.foreground_job()) {
+                    s.running = true;
+                    s.name = process_name(fg).unwrap_or(s.name);
+                }
+            }
+            (TabKind::Claude(_), Some(Body::Proc(p))) => {
+                s.running = p.pty.as_mut().is_some_and(|t| t.alive());
+            }
+            (TabKind::File(_), Some(Body::File(v))) => s.unsaved = v.modified(),
+            _ => {}
+        }
+        s
+    }
+
+    fn close_tab_now(&mut self, id: TabId) {
+        if let Some(Body::Proc(mut p)) = self.bodies.remove(&id)
+            && let Some(pty) = p.pty.as_mut()
+        {
+            pty.terminate();
+        }
+        self.model.remove_tab(id);
+        self.titles.remove(&id);
+        self.scroll_mode = false;
+        self.on_shown();
+        self.save_layout();
+    }
+
+    fn resize_all(&mut self) {
+        let r = self.content_rect();
+        for body in self.bodies.values_mut() {
+            if let Body::Proc(p) = body
+                && p.screen.size() != (r.width, r.height)
+            {
+                p.screen.resize(r.width, r.height);
+                if let Some(pty) = &p.pty {
+                    pty.resize(r.width, r.height);
+                }
+            }
+        }
+        self.dirty = true;
+    }
+
+    /// Called after the visible tab may have changed.
+    fn on_shown(&mut self) {
+        if let Some(id) = self.model.visible_id()
+            && let Some(Tab {
+                kind: TabKind::Claude(c),
+                ..
+            }) = self.model.tab_mut(id)
+        {
+            claude::seen(c);
+        }
+        self.dirty = true;
+    }
+
+    // ---- events ----
+
+    fn on_signal(&mut self, s: i32) {
+        match s {
+            signal_hook::consts::SIGWINCH => {
+                self.size = hostterm::size();
+                self.resize_all();
+            }
+            _ => {
+                // SIGTERM, SIGHUP: nothing can be asked.
+                self.quit = true;
+            }
+        }
+    }
+
+    fn on_pty(&mut self, ev: PtyEvent) {
+        match ev {
+            PtyEvent::Output(id, bytes) => {
+                let visible = self.model.visible_id() == Some(id);
+                if let Some(Body::Proc(p)) = self.bodies.get_mut(&id) {
+                    let reply = p.screen.advance(&bytes);
+                    if !reply.is_empty()
+                        && let Some(pty) = p.pty.as_mut()
+                    {
+                        pty.write(&reply);
+                    }
+                    if visible {
+                        self.dirty = true;
+                    }
+                }
+            }
+            PtyEvent::Closed(id) => self.on_exit(id),
+        }
+    }
+
+    fn on_exit(&mut self, id: TabId) {
+        let Some(tab) = self.model.tab(id).cloned() else {
+            return;
+        };
+        match tab.kind {
+            TabKind::Shell => {
+                if let Some(Body::Proc(mut p)) = self.bodies.remove(&id)
+                    && let Some(pty) = p.pty.as_mut()
+                {
+                    pty.terminate();
+                }
+                self.model.remove_tab(id);
+                self.on_shown();
+                self.save_layout();
+            }
+            TabKind::Claude(_) => {
+                let mut quick = false;
+                if let Some(Body::Proc(p)) = self.bodies.get_mut(&id) {
+                    if let Some(mut pty) = p.pty.take() {
+                        pty.terminate();
+                    }
+                    quick = p.spawned_at.elapsed() < Duration::from_secs(5);
+                }
+                if let Some(Tab {
+                    kind: TabKind::Claude(c),
+                    ..
+                }) = self.model.tab_mut(id)
+                {
+                    if c.resuming && quick && !c.got_session_start {
+                        c.resume_failed = true;
+                    }
+                    claude::process_exited(c);
+                }
+                if self.model.visible_id() == Some(id) {
+                    self.scroll_mode = false;
+                }
+                self.dirty = true;
+            }
+            TabKind::File(_) => {}
+        }
+    }
+
+    fn on_hook(&mut self, r: Received) {
+        let visible = self.model.visible_id() == Some(r.tab);
+        let Some(Tab {
+            kind: TabKind::Claude(c),
+            ..
+        }) = self.model.tab_mut(r.tab)
+        else {
+            return;
+        };
+        let before = c.session_id.clone();
+        claude::reduce(c, &r.event, visible);
+        let changed_id = c.session_id != before;
+        self.dirty = true;
+        if changed_id {
+            self.save_layout();
+        }
+    }
+
+    fn tick(&mut self) {
+        let ids: Vec<TabId> = self
+            .model
+            .ws()
+            .tabs
+            .iter()
+            .filter(|t| t.kind == TabKind::Shell)
+            .map(|t| t.id)
+            .collect();
+        for id in ids {
+            let Some(Body::Proc(p)) = self.bodies.get(&id) else {
+                continue;
+            };
+            let Some(pty) = &p.pty else { continue };
+            let pid = pty.foreground_job().or(pty.pid());
+            if let Some(name) = pid.and_then(process_name)
+                && self.titles.get(&id) != Some(&name)
+            {
+                self.titles.insert(id, name);
+                self.dirty = true;
+            }
+        }
+    }
+
+    fn on_input(&mut self, ev: InputEvent) {
+        let had_status = self.status.take().is_some();
+        let focus = self.focus();
+        let route = self.router.route(focus, &ev);
+        self.dirty = self.dirty
+            || had_status
+            || !matches!(route, Route::Process(_) | Route::ProcessPaste(_));
+        match route {
+            Route::Process(bytes) => self.write_visible(&bytes),
+            Route::ProcessPaste(p) => {
+                let bracketed = matches!(self.visible_body(), Some(Body::Proc(p)) if p.screen.bracketed_paste());
+                let mut bytes = vec![];
+                if bracketed {
+                    bytes.extend_from_slice(b"\x1b[200~");
+                }
+                bytes.extend_from_slice(&p);
+                if bracketed {
+                    bytes.extend_from_slice(b"\x1b[201~");
+                }
+                self.write_visible(&bytes);
+            }
+            Route::Command(c) => self.command(c),
+            Route::Unknown(k) => self.status = Some(format!("unknown key: ctrl+b {k}")),
+            Route::Focused(k) => self.focused_key(focus, k),
+            Route::FocusedPaste(p) => self.focused_paste(focus, p),
+            Route::Prefix | Route::Drop => {}
+        }
+    }
+
+    fn write_visible(&mut self, bytes: &[u8]) {
+        let Some(id) = self.model.visible_id() else {
+            return;
+        };
+        if let Some(Tab {
+            kind: TabKind::Claude(c),
+            ..
+        }) = self.model.tab_mut(id)
+            && c.state == claude::ClaudeState::NeedsYou
+        {
+            claude::answered(c);
+            self.dirty = true;
+        }
+        if let Some(Body::Proc(p)) = self.bodies.get_mut(&id) {
+            if p.screen.display_offset() != 0 {
+                p.screen.scroll_to_bottom();
+                self.dirty = true;
+            }
+            if let Some(pty) = p.pty.as_mut() {
+                pty.write(bytes);
+            }
+        }
+    }
+
+    fn command(&mut self, c: Command) {
+        match c {
+            Command::NewTab => {
+                let dir = self.model.ws().dir.clone();
+                self.new_shell(dir);
+                self.on_shown();
+                self.save_layout();
+            }
+            Command::NewClaude => {
+                self.new_claude();
+                self.save_layout();
+            }
+            Command::CloseTab => {
+                if let Some(id) = self.model.visible_id() {
+                    self.ask_close_tab(id);
+                }
+            }
+            Command::NextTab => self.switch(|m| m.next_tab()),
+            Command::PrevTab => self.switch(|m| m.prev_tab()),
+            Command::GotoTab(n) => {
+                if let Err(e) = self.model.goto_tab(n) {
+                    self.status = Some(e);
+                } else {
+                    self.after_switch();
+                }
+            }
+            Command::Quit => {
+                let ids: Vec<TabId> = self
+                    .model
+                    .workspaces
+                    .iter()
+                    .flat_map(|w| w.tabs.iter().map(|t| t.id))
+                    .collect();
+                let all: Vec<TabStatus> = ids.into_iter().map(|id| self.tab_status(id)).collect();
+                match crate::model::quit_question(&all) {
+                    Some(text) => {
+                        self.modal = Some(Modal::Question {
+                            text,
+                            action: Pending::Quit,
+                        })
+                    }
+                    None => self.quit = true,
+                }
+            }
+            Command::ToggleSidebar => {
+                self.model.sidebar_visible = !self.model.sidebar_visible;
+                if !self.model.sidebar_visible {
+                    self.side_focus = None;
+                }
+                self.resize_all();
+                self.save_layout();
+            }
+            Command::FocusWorkspaces => self.focus_side(SideList::Workspaces, self.model.active),
+            Command::FocusSessions => self.focus_side(SideList::Sessions, 0),
+            Command::FocusFiles => self.focus_side(SideList::Files, 0),
+            Command::Scroll => {
+                if matches!(self.visible_body(), Some(Body::Proc(_))) {
+                    self.scroll_mode = true;
+                    self.side_focus = None;
+                }
+            }
+            Command::Help => self.modal = Some(Modal::Help),
+        }
+    }
+
+    fn switch(&mut self, f: impl FnOnce(&mut Model)) {
+        f(&mut self.model);
+        self.after_switch();
+    }
+
+    fn after_switch(&mut self) {
+        self.scroll_mode = false;
+        self.on_shown();
+        self.save_layout();
+    }
+
+    fn focus_side(&mut self, list: SideList, sel: usize) {
+        if !self.model.sidebar_visible {
+            self.model.sidebar_visible = true;
+            self.resize_all();
+            self.save_layout();
+        }
+        self.scroll_mode = false;
+        self.side_focus = Some(SideFocus { list, sel });
+    }
+
+    fn ask_close_tab(&mut self, id: TabId) {
+        let s = self.tab_status(id);
+        match crate::model::tab_close_question(&s) {
+            Some(text) => {
+                self.modal = Some(Modal::Question {
+                    text,
+                    action: Pending::CloseTab(id),
+                })
+            }
+            None => self.close_tab_now(id),
+        }
+    }
+
+    fn focused_key(&mut self, focus: Focus, k: KeyEvent) {
+        match focus {
+            Focus::Modal => self.modal_key(k),
+            Focus::Sidebar => self.sidebar_key(k),
+            Focus::Scroll => self.scroll_key(k),
+            Focus::Content(Content::Ended) => {
+                let Some(id) = self.model.visible_id() else {
+                    return;
+                };
+                let failed = matches!(self.model.tab(id), Some(Tab { kind: TabKind::Claude(c), .. }) if c.resume_failed);
+                match k.key {
+                    Key::Enter => self.restart_claude(id, false),
+                    Key::Char('n') if failed => self.restart_claude(id, true),
+                    _ => {}
+                }
+            }
+            Focus::Content(Content::File) => {}
+            _ => {}
+        }
+    }
+
+    fn focused_paste(&mut self, focus: Focus, p: Vec<u8>) {
+        if focus == Focus::Modal
+            && let Some(Modal::Prompt { value, error, .. }) = &mut self.modal
+        {
+            let text = String::from_utf8_lossy(&p).replace(['\r', '\n'], "");
+            value.push_str(&text);
+            *error = None;
+        }
+    }
+
+    fn modal_key(&mut self, k: KeyEvent) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+        match modal {
+            Modal::Help => {}
+            Modal::Question { action, .. } => {
+                if k.key == Key::Char('y') {
+                    self.confirm(action);
+                }
+            }
+            Modal::Prompt {
+                label,
+                mut value,
+                mut error,
+                stage,
+            } => match k.key {
+                Key::Esc => {}
+                Key::Enter => self.prompt_submit(label, value, stage),
+                Key::Backspace | Key::Ctrl('h') => {
+                    value.pop();
+                    error = None;
+                    self.modal = Some(Modal::Prompt {
+                        label,
+                        value,
+                        error,
+                        stage,
+                    });
+                }
+                Key::Ctrl('u') => {
+                    self.modal = Some(Modal::Prompt {
+                        label,
+                        value: String::new(),
+                        error: None,
+                        stage,
+                    });
+                }
+                Key::Char(c) => {
+                    value.push(c);
+                    self.modal = Some(Modal::Prompt {
+                        label,
+                        value,
+                        error: None,
+                        stage,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::Prompt {
+                        label,
+                        value,
+                        error,
+                        stage,
+                    })
+                }
+            },
+        }
+    }
+
+    fn confirm(&mut self, action: Pending) {
+        match action {
+            Pending::CloseTab(id) => self.close_tab_now(id),
+            Pending::Quit => self.quit = true,
+            Pending::CloseWorkspace(i) => self.close_workspace_now(i),
+        }
+    }
+
+    fn prompt_submit(&mut self, label: String, value: String, stage: PromptStage) {
+        match stage {
+            PromptStage::WorkspaceDir => {
+                let base = self.model.ws().dir.clone();
+                let dir = resolve_dir(&base, value.trim());
+                if !dir.is_dir() {
+                    let error = Some(format!("not a directory: {}", value.trim()));
+                    self.modal = Some(Modal::Prompt {
+                        label,
+                        value,
+                        error,
+                        stage: PromptStage::WorkspaceDir,
+                    });
+                    return;
+                }
+                let name = basename(&dir);
+                self.modal = Some(Modal::Prompt {
+                    label: "Workspace name:".into(),
+                    value: name,
+                    error: None,
+                    stage: PromptStage::WorkspaceName(dir),
+                });
+            }
+            PromptStage::WorkspaceName(dir) => {
+                let name = if value.trim().is_empty() {
+                    basename(&dir)
+                } else {
+                    value.trim().to_string()
+                };
+                self.model.add_workspace(name, dir.clone());
+                self.new_shell(dir);
+                self.side_focus = None;
+                self.after_switch();
+            }
+        }
+    }
+
+    fn sidebar_key(&mut self, k: KeyEvent) {
+        let Some(mut sf) = self.side_focus else {
+            return;
+        };
+        let len = match sf.list {
+            SideList::Workspaces => self.model.workspaces.len(),
+            SideList::Sessions => self.model.claude_tabs().len(),
+            SideList::Files => self.tree_lines().len(),
+        };
+        match k.key {
+            Key::Esc => {
+                self.side_focus = None;
+                return;
+            }
+            Key::Char('j') | Key::Down => sf.sel = (sf.sel + 1).min(len.saturating_sub(1)),
+            Key::Char('k') | Key::Up => sf.sel = sf.sel.saturating_sub(1),
+            _ => match sf.list {
+                SideList::Workspaces => return self.workspace_key(sf, k),
+                SideList::Sessions => {
+                    if k.key == Key::Enter {
+                        let target = self
+                            .model
+                            .claude_tabs()
+                            .get(sf.sel)
+                            .map(|(_, _, t, _)| t.id);
+                        if let Some(id) = target {
+                            self.model.show_tab(id);
+                            self.side_focus = None;
+                            self.after_switch();
+                        }
+                        return;
+                    }
+                }
+                SideList::Files => {}
+            },
+        }
+        self.side_focus = Some(sf);
+    }
+
+    fn workspace_key(&mut self, sf: SideFocus, k: KeyEvent) {
+        match k.key {
+            Key::Enter => {
+                self.model.switch_workspace(sf.sel);
+                self.side_focus = None;
+                self.after_switch();
+            }
+            Key::Char('n') => {
+                let dir = self.model.ws().dir.to_string_lossy().into_owned();
+                self.modal = Some(Modal::Prompt {
+                    label: "Workspace directory:".into(),
+                    value: dir,
+                    error: None,
+                    stage: PromptStage::WorkspaceDir,
+                });
+            }
+            Key::Char('x') => {
+                if self.model.workspaces.len() <= 1 {
+                    self.status = Some("cannot close the last workspace - ctrl+b q quits".into());
+                    return;
+                }
+                let i = sf.sel.min(self.model.workspaces.len() - 1);
+                let ids: Vec<TabId> = self.model.workspaces[i].tabs.iter().map(|t| t.id).collect();
+                let all: Vec<TabStatus> = ids.into_iter().map(|id| self.tab_status(id)).collect();
+                let name = self.model.workspaces[i].name.clone();
+                match crate::model::workspace_close_question(&name, &all) {
+                    Some(text) => {
+                        self.modal = Some(Modal::Question {
+                            text,
+                            action: Pending::CloseWorkspace(i),
+                        })
+                    }
+                    None => self.close_workspace_now(i),
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn close_workspace_now(&mut self, i: usize) {
+        match self.model.remove_workspace(i) {
+            Ok(ws) => {
+                for t in ws.tabs {
+                    if let Some(Body::Proc(mut p)) = self.bodies.remove(&t.id)
+                        && let Some(pty) = p.pty.as_mut()
+                    {
+                        pty.terminate();
+                    }
+                }
+                if let Some(sf) = &mut self.side_focus {
+                    sf.sel = sf.sel.min(self.model.workspaces.len() - 1);
+                }
+                self.after_switch();
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
+    fn scroll_key(&mut self, k: KeyEvent) {
+        let rows = self.content_rect().height as i32;
+        let Some(id) = self.model.visible_id() else {
+            return;
+        };
+        let Some(Body::Proc(p)) = self.bodies.get_mut(&id) else {
+            return;
+        };
+        match k.key {
+            Key::Char('k') | Key::Up => p.screen.scroll(1),
+            Key::Char('j') | Key::Down => p.screen.scroll(-1),
+            Key::Ctrl('u') => p.screen.scroll(rows / 2),
+            Key::Ctrl('d') => p.screen.scroll(-(rows / 2)),
+            Key::Char('g') => p.screen.scroll_to_top(),
+            Key::Char('G') => p.screen.scroll_to_bottom(),
+            Key::Char('q') | Key::Esc => {
+                p.screen.scroll_to_bottom();
+                self.scroll_mode = false;
+            }
+            other => self.status = Some(format!("scroll mode - q leaves ({})", describe(&other))),
+        }
+    }
+
+    // ---- layout ----
+
+    fn save_layout(&mut self) {}
+
+    fn shutdown(&mut self) {
+        self.save_layout();
+        for body in self.bodies.values_mut() {
+            if let Body::Proc(p) = body
+                && let Some(pty) = p.pty.as_mut()
+            {
+                pty.terminate();
+            }
+        }
+    }
+}
+
+/// Resolves what the user typed for a directory: `~` is the home directory, a relative path is
+/// taken from `base`.
+pub fn resolve_dir(base: &Path, typed: &str) -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_default();
+    let p = if typed == "~" {
+        home
+    } else if let Some(rest) = typed.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        let p = PathBuf::from(typed);
+        if p.is_absolute() { p } else { base.join(p) }
+    };
+    p.canonicalize().unwrap_or(p)
+}
+
+/// The directory a shell tab is in now.
+pub fn shell_cwd(pty: &Pty) -> Option<PathBuf> {
+    pty.pid().and_then(process_cwd)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn typed_directories() {
+        let home = PathBuf::from(std::env::var("HOME").unwrap());
+        let base = std::env::temp_dir();
+        assert_eq!(resolve_dir(&base, "~"), home.canonicalize().unwrap());
+        assert_eq!(
+            resolve_dir(Path::new("/"), "tmp"),
+            PathBuf::from("/tmp").canonicalize().unwrap()
+        );
+    }
+}
