@@ -164,7 +164,9 @@ impl Screen {
                     continue;
                 };
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                    out.set_symbol("");
+                    // The right half of a wide character: a blank cell, which ratatui's diff
+                    // skips after the wide symbol.
+                    out.reset();
                     continue;
                 }
                 let mut sym = String::new();
@@ -254,6 +256,7 @@ mod tests {
         assert_eq!(buf[(0, 0)].fg, Color::Rgb(255, 0, 0));
         assert_eq!(buf[(0, 1)].symbol(), "日");
         assert_eq!(buf[(2, 1)].symbol(), "本");
+        assert_eq!(buf[(1, 1)].symbol(), " ");
     }
 
     #[test]
@@ -290,7 +293,7 @@ mod bench {
     fn parse_speed() {
         let line: Vec<u8> = (0..200)
             .map(|i| b'A' + (i % 26) as u8)
-            .chain([b'\r', b'\n'])
+            .chain(*b"\r\n")
             .collect();
         let chunk: Vec<u8> = line.iter().cycle().take(4096).copied().collect();
         let mut s = super::Screen::new(170, 48);
@@ -299,5 +302,19 @@ mod bench {
             s.advance(&chunk);
         }
         eprintln!("100MB parsed in {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod split_utf8 {
+    #[test]
+    fn a_character_split_across_reads_is_kept() {
+        let bytes = "RED 日本\r\nnext".as_bytes();
+        for cut in 1..bytes.len() {
+            let mut s = super::Screen::new(20, 3);
+            s.advance(&bytes[..cut]);
+            s.advance(&bytes[cut..]);
+            assert_eq!(s.row_text(0), "RED 日本", "cut at {cut}");
+        }
     }
 }

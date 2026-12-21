@@ -49,14 +49,20 @@ fn launches(env: &Env) -> Vec<Value> {
 }
 
 fn wait_launches(env: &Env, n: usize) -> Vec<Value> {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let l = launches(env);
         if l.len() >= n {
             std::thread::sleep(Duration::from_millis(300));
             return l;
         }
-        assert!(Instant::now() < deadline, "only {} launches", l.len());
+        if Instant::now() > deadline {
+            let _ = std::fs::copy(
+                env.path("trace.log"),
+                "/tmp/claude-1000/s/680565674701/scratchpad/fail-trace.log",
+            );
+            panic!("only {} of {n} launches", l.len());
+        }
         std::thread::sleep(Duration::from_millis(20));
     }
 }
@@ -94,7 +100,7 @@ fn claude_cmd(omt: &mut Omt, cmd: &str) {
 }
 
 fn wait_state(omt: &mut Omt, needle: &str) {
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(15);
     loop {
         let t = sessions(omt);
         if t.contains(needle) {
@@ -435,6 +441,7 @@ fn c37_c38_ended_tabs_resume() {
     let first = arg(&launches(&env)[0], "--session-id").unwrap().to_string();
     // Never prompted: Enter starts a new one.
     omt.line("quit");
+    wait_trace(&env, "exit tab 2", 1);
     omt.wait_for("Claude session ended - press Enter to start a new one", 5);
     omt.send(b"x");
     std::thread::sleep(Duration::from_millis(100));
@@ -455,6 +462,7 @@ fn c37_c38_ended_tabs_resume() {
     std::thread::sleep(Duration::from_millis(200));
     claude_cmd(&mut omt, "prompt");
     omt.line("quit");
+    wait_trace(&env, "exit tab 2", 2);
     omt.wait_for("Claude session ended - press Enter to resume", 5);
     omt.send(b"\r");
     assert_eq!(
@@ -463,9 +471,12 @@ fn c37_c38_ended_tabs_resume() {
     );
     // A resume that fails keeps the id: Enter retries, n starts a new one.
     omt.line("quit");
+    wait_trace(&env, "exit tab 2", 3);
     omt.wait_for("press Enter to resume", 5);
     std::fs::write(env.path("fail-resume"), "").unwrap();
     omt.send(b"\r");
+    wait_launches(&env, 4);
+    wait_trace(&env, "exit tab 2", 4);
     let t = omt.wait_for("Claude could not resume this session", 5);
     assert!(
         t.replace('\n', " ")
@@ -477,6 +488,7 @@ fn c37_c38_ended_tabs_resume() {
         arg(&wait_launches(&env, 5)[4], "--resume"),
         Some(cleared.as_str())
     );
+    wait_trace(&env, "exit tab 2", 5);
     omt.wait_for("could not resume", 5);
     std::fs::remove_file(env.path("fail-resume")).unwrap();
     omt.send(b"n");

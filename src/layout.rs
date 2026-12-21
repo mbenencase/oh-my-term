@@ -122,6 +122,49 @@ pub fn save(dir: &Path, layout: &Layout) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Saves on a background thread so the UI never waits on the disk. Only the newest layout
+/// waiting to be written is kept; `finish` writes the last one and waits for it.
+pub struct Saver {
+    tx: Option<crossbeam_channel::Sender<Layout>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    pub fn new(dir: PathBuf) -> Saver {
+        let (tx, rx) = crossbeam_channel::unbounded::<Layout>();
+        let handle = std::thread::Builder::new()
+            .name("layout-saver".into())
+            .spawn(move || {
+                while let Ok(mut l) = rx.recv() {
+                    while let Ok(newer) = rx.try_recv() {
+                        l = newer;
+                    }
+                    let _ = save(&dir, &l);
+                }
+            })
+            .ok();
+        Saver {
+            tx: Some(tx),
+            handle,
+        }
+    }
+
+    pub fn save(&self, l: Layout) {
+        if let Some(tx) = &self.tx {
+            let _ = tx.send(l);
+        }
+    }
+
+    /// Writes `l` after anything queued, and returns once it is on disk.
+    pub fn finish(&mut self, l: Layout) {
+        self.save(l);
+        self.tx = None;
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -198,6 +241,24 @@ mod tests {
         // A temp file left by a process killed before its rename changes nothing.
         std::fs::write(dir.path().join("layout.json.tmp-999"), "{garbage").unwrap();
         assert!(matches!(load(dir.path()), Loaded::Ok(_)));
+    }
+
+    #[test]
+    fn the_saver_writes_the_last_layout() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut saver = Saver::new(dir.path().to_path_buf());
+        let mut l = sample();
+        for i in 0..50 {
+            l.active_workspace = i % 2;
+            saver.save(l.clone());
+        }
+        l.active_workspace = 0;
+        l.sidebar_visible = false;
+        saver.finish(l.clone());
+        match load(dir.path()) {
+            Loaded::Ok(got) => assert_eq!(got, l),
+            _ => panic!("not saved"),
+        }
     }
 
     #[test]

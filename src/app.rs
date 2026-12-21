@@ -86,14 +86,29 @@ pub struct App {
     status: Option<String>,
     note: Option<String>,
     titles: HashMap<TabId, String>,
-    state_dir: PathBuf,
     lock: Option<layout::Lock>,
+    saver: Option<layout::Saver>,
     size: (u16, u16),
     pty_tx: Sender<PtyEvent>,
     socket: Option<claude::Socket>,
     omt: PathBuf,
     quit: bool,
     dirty: bool,
+}
+
+/// Appends a line to the file `OMT_TRACE` names, for debugging tests.
+fn trace(msg: impl FnOnce() -> String) {
+    use std::sync::OnceLock;
+    static PATH: OnceLock<Option<PathBuf>> = OnceLock::new();
+    if let Some(p) = PATH.get_or_init(|| std::env::var_os("OMT_TRACE").map(PathBuf::from))
+        && let Ok(mut f) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(p)
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{}", msg());
+    }
 }
 
 pub fn run() -> Result<()> {
@@ -107,6 +122,7 @@ pub fn run() -> Result<()> {
     let state_dir = layout::state_dir();
     let lock = layout::lock(&state_dir);
     hostterm::enter()?;
+    trace(|| format!("started pid {}", std::process::id()));
     spawn_input(input_tx, sig_tx.clone());
     spawn_signals(sig_tx)?;
 
@@ -120,8 +136,8 @@ pub fn run() -> Result<()> {
         status: None,
         note: None,
         titles: HashMap::new(),
-        state_dir: state_dir.clone(),
         lock: None,
+        saver: None,
         size: hostterm::size(),
         pty_tx,
         socket,
@@ -136,6 +152,9 @@ pub fn run() -> Result<()> {
             Some("another oh-my-term is running - this window's layout will not be saved".into());
         layout::Loaded::None
     };
+    if lock.is_some() {
+        app.saver = Some(layout::Saver::new(state_dir.clone()));
+    }
     app.lock = lock;
     match loaded {
         layout::Loaded::Ok(l) if !l.workspaces.is_empty() => app.restore(l),
@@ -566,6 +585,7 @@ impl App {
     // ---- events ----
 
     fn on_signal(&mut self, s: i32) {
+        trace(|| format!("signal {s}"));
         match s {
             signal_hook::consts::SIGWINCH => {
                 self.size = hostterm::size();
@@ -599,6 +619,7 @@ impl App {
     }
 
     fn on_exit(&mut self, id: TabId) {
+        trace(|| format!("exit tab {id}"));
         let Some(tab) = self.model.tab(id).cloned() else {
             return;
         };
@@ -641,6 +662,7 @@ impl App {
     }
 
     fn on_hook(&mut self, r: Received) {
+        trace(|| format!("hook tab {} {:?}", r.tab, r.event));
         let visible = self.model.visible_id() == Some(r.tab);
         let Some(Tab {
             kind: TabKind::Claude(c),
@@ -686,6 +708,7 @@ impl App {
         let had_status = self.status.take().is_some();
         let focus = self.focus();
         let route = self.router.route(focus, &ev);
+        trace(|| format!("input {ev:?} focus {focus:?} route {route:?}"));
         self.dirty = self.dirty
             || had_status
             || !matches!(route, Route::Process(_) | Route::ProcessPaste(_));
@@ -1091,11 +1114,17 @@ impl App {
     // ---- layout ----
 
     fn save_layout(&mut self) {
-        if self.lock.is_none() {
-            return;
+        if let Some(saver) = &self.saver {
+            saver.save(self.to_layout());
         }
+    }
+
+    /// Writes the layout and waits until it is on disk: on quit and on signals.
+    fn save_layout_now(&mut self) {
         let l = self.to_layout();
-        let _ = layout::save(&self.state_dir, &l);
+        if let Some(saver) = self.saver.as_mut() {
+            saver.finish(l);
+        }
     }
 
     fn to_layout(&self) -> layout::Layout {
@@ -1252,7 +1281,7 @@ impl App {
     fn open_file_body(&mut self, _id: TabId, _path: &Path) {}
 
     fn shutdown(&mut self) {
-        self.save_layout();
+        self.save_layout_now();
         for body in self.bodies.values_mut() {
             if let Body::Proc(p) = body
                 && let Some(pty) = p.pty.as_mut()

@@ -378,3 +378,62 @@ mod tests {
         assert!(!too_small(40, 8));
     }
 }
+
+#[cfg(test)]
+mod wide_redraw {
+    use crate::term::Screen;
+    use ratatui::backend::CrosstermBackend;
+    use ratatui::layout::Rect;
+    use ratatui::{Terminal, TerminalOptions, Viewport};
+
+    /// Draws frames through the real crossterm backend into bytes and reads them back with a
+    /// VT emulator, as a host terminal would.
+    fn host_row(frames: &[&[u8]]) -> String {
+        let area = Rect::new(0, 0, 20, 2);
+        #[derive(Clone, Default)]
+        struct Shared(std::rc::Rc<std::cell::RefCell<Vec<u8>>>);
+        impl std::io::Write for Shared {
+            fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut().extend_from_slice(b);
+                Ok(b.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let out = Shared::default();
+        let backend = CrosstermBackend::new(out.clone());
+        let mut t = Terminal::with_options(
+            backend,
+            TerminalOptions {
+                viewport: Viewport::Fixed(area),
+            },
+        )
+        .unwrap();
+        let mut s = Screen::new(20, 2);
+        for f in frames {
+            s.advance(f);
+            t.draw(|fr| s.draw(fr.area(), fr.buffer_mut())).unwrap();
+        }
+        drop(t);
+        let bytes = out.0.borrow().clone();
+        let mut host = Screen::new(20, 2);
+        host.advance(&bytes);
+        host.row_text(0)
+    }
+
+    #[test]
+    fn wide_chars_over_old_text() {
+        let row = host_row(&[
+            b"To run a command",
+            "\x1b[H\x1b[2KRED \u{65e5}\u{672c}".as_bytes(),
+        ]);
+        assert_eq!(row, "RED \u{65e5}\u{672c}");
+    }
+
+    #[test]
+    fn wide_chars_split_across_frames() {
+        let row = host_row(&["RED \u{65e5}".as_bytes(), "\u{672c}".as_bytes()]);
+        assert_eq!(row, "RED \u{65e5}\u{672c}");
+    }
+}

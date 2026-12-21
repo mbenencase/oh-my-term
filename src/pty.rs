@@ -154,10 +154,10 @@ pub fn session_jobs(leader: u32) -> Vec<(u32, String)> {
         let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
             continue;
         };
-        if let Some((name, sid)) = parse_stat(&stat) {
-            if sid == leader {
-                out.push((pid, name));
-            }
+        if let Some((name, sid)) = parse_stat(&stat)
+            && sid == leader
+        {
+            out.push((pid, name));
         }
     }
     out.sort();

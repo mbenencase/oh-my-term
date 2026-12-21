@@ -17,6 +17,20 @@ pub struct Env {
     pub root: tempfile::TempDir,
 }
 
+impl Drop for Env {
+    fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(dir) = std::env::var("OMT_KEEP_TRACES")
+        {
+            let name = std::thread::current()
+                .name()
+                .unwrap_or("test")
+                .replace("::", "-");
+            let _ = std::fs::copy(self.path("trace.log"), format!("{dir}/{name}.trace"));
+        }
+    }
+}
+
 impl Env {
     pub fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
@@ -33,6 +47,26 @@ impl Env {
     }
     pub fn state(&self) -> PathBuf {
         self.path("state")
+    }
+}
+
+/// Waits until the trace log holds at least `n` lines containing `needle`.
+pub fn wait_trace(env: &Env, needle: &str, n: usize) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let count = std::fs::read_to_string(env.path("trace.log"))
+            .unwrap_or_default()
+            .matches(needle)
+            .count();
+        if count >= n {
+            std::thread::sleep(Duration::from_millis(100));
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "trace has {count} of {n} {needle:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
     }
 }
 
@@ -92,9 +126,11 @@ impl Omt {
         cmd.env("XDG_RUNTIME_DIR", env.path("run"));
         cmd.env("SHELL", "/bin/bash");
         cmd.env("TERM", "xterm-256color");
+        cmd.env("LANG", "C.UTF-8");
         cmd.env("PS1", "$ ");
         cmd.env("BASH_ENV", "");
         cmd.env("INPUTRC", "/dev/null");
+        cmd.env("OMT_TRACE", env.path("trace.log"));
         for (k, v) in o.env {
             cmd.env(k, v);
         }
@@ -188,7 +224,10 @@ impl Omt {
                 return t;
             }
             if Instant::now() > deadline {
-                panic!("timed out waiting for {needle:?}; screen:\n{t}");
+                panic!(
+                    "timed out waiting for {needle:?}; threads: {}; screen:\n{t}",
+                    self.threads()
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         }
@@ -226,6 +265,30 @@ impl Omt {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Each thread of omt with what it is blocked in, for timeouts.
+    pub fn threads(&self) -> String {
+        let pid = self.pid();
+        let mut out = vec![];
+        if let Ok(rd) = std::fs::read_dir(format!("/proc/{pid}/task")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let comm = std::fs::read_to_string(p.join("comm")).unwrap_or_default();
+                let wchan = std::fs::read_to_string(p.join("wchan")).unwrap_or_default();
+                let stat = std::fs::read_to_string(p.join("stat")).unwrap_or_default();
+                let state = stat
+                    .rsplit(')')
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .to_string();
+                out.push(format!("{}={}:{}", comm.trim(), state, wchan));
+            }
+        }
+        out.join(" ")
     }
 
     pub fn pid(&self) -> i32 {
