@@ -16,7 +16,7 @@ use crate::hostterm;
 use crate::input::{InputEvent, InputParser, Key, KeyEvent};
 use crate::keys::{Command, Content, Focus, Route, Router, describe};
 use crate::model::{ClaudeTab, Model, Tab, TabId, TabKind, TabStatus, basename};
-use crate::pty::{Pty, PtyEvent, Spec, process_cwd, process_name, which};
+use crate::pty::{Pty, PtyEvent, Spec, process_cwd, process_name, session_jobs, which};
 use crate::term::Screen;
 use crate::ui;
 
@@ -476,9 +476,13 @@ impl App {
         };
         match (&tab.kind, self.bodies.get_mut(&id)) {
             (TabKind::Shell, Some(Body::Proc(p))) => {
-                if let Some(fg) = p.pty.as_ref().and_then(|t| t.foreground_job()) {
-                    s.running = true;
-                    s.name = process_name(fg).unwrap_or(s.name);
+                if let Some(pty) = &p.pty {
+                    let jobs = pty.pid().map(session_jobs).unwrap_or_default();
+                    let fg = pty.foreground_job().and_then(process_name);
+                    if let Some(name) = fg.or_else(|| jobs.first().map(|(_, n)| n.clone())) {
+                        s.running = true;
+                        s.name = name;
+                    }
                 }
             }
             (TabKind::Claude(_), Some(Body::Proc(p))) => {

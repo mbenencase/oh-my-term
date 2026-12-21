@@ -282,3 +282,22 @@ mod tests {
         assert_eq!(reply, b"\x1b[1;3R");
     }
 }
+
+#[cfg(test)]
+mod bench {
+    #[test]
+    #[ignore]
+    fn parse_speed() {
+        let line: Vec<u8> = (0..200)
+            .map(|i| b'A' + (i % 26) as u8)
+            .chain([b'\r', b'\n'])
+            .collect();
+        let chunk: Vec<u8> = line.iter().cycle().take(4096).copied().collect();
+        let mut s = super::Screen::new(170, 48);
+        let t = std::time::Instant::now();
+        for _ in 0..(100_000_000 / 4096) {
+            s.advance(&chunk);
+        }
+        eprintln!("100MB parsed in {:?}", t.elapsed());
+    }
+}
