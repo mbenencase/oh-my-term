@@ -11,7 +11,9 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
 use crate::claude::{self, Received, Restart};
-use crate::editor::FileView;
+use crate::editor::{Outcome, Register};
+use crate::files::Tree;
+use crate::fileview::FileView;
 use crate::hostterm;
 use crate::input::{InputEvent, InputParser, Key, KeyEvent};
 use crate::keys::{Command, Content, Focus, Route, Router, describe};
@@ -94,6 +96,11 @@ pub struct App {
     omt: PathBuf,
     quit: bool,
     dirty: bool,
+    /// The file tree of each workspace directory that was browsed.
+    trees: HashMap<PathBuf, Tree>,
+    /// The unnamed register, shared by every file tab.
+    register: Register,
+    ticks: u64,
 }
 
 /// Appends a line to the file `OMT_TRACE` names, for debugging tests.
@@ -144,6 +151,9 @@ pub fn run() -> Result<()> {
         omt: claude::own_path(),
         quit: false,
         dirty: true,
+        trees: HashMap::new(),
+        register: Register::default(),
+        ticks: 0,
     };
     let loaded = if lock.is_some() {
         layout::load(&state_dir)
@@ -341,6 +351,9 @@ impl App {
             let line = total - p.screen.display_offset();
             return format!("scroll {line}/{total}");
         }
+        if let Some(Body::File(v)) = self.visible_body() {
+            return v.status();
+        }
         if let Some(n) = &self.note {
             return n.clone();
         }
@@ -348,7 +361,17 @@ impl App {
     }
 
     pub fn tree_lines(&self) -> Vec<String> {
-        vec![]
+        self.trees
+            .get(&self.model.ws().dir)
+            .map(Tree::lines)
+            .unwrap_or_default()
+    }
+
+    fn tree_mut(&mut self) -> &mut Tree {
+        let dir = self.model.ws().dir.clone();
+        self.trees
+            .entry(dir.clone())
+            .or_insert_with(|| Tree::new(dir))
     }
 
     fn visible_body(&self) -> Option<&Body> {
@@ -572,6 +595,11 @@ impl App {
     /// Called after the visible tab may have changed.
     fn on_shown(&mut self) {
         if let Some(id) = self.model.visible_id()
+            && let Some(Body::File(v)) = self.bodies.get_mut(&id)
+        {
+            v.poll();
+        }
+        if let Some(id) = self.model.visible_id()
             && let Some(Tab {
                 kind: TabKind::Claude(c),
                 ..
@@ -681,6 +709,10 @@ impl App {
     }
 
     fn tick(&mut self) {
+        self.ticks += 1;
+        if self.ticks % 2 == 0 {
+            self.poll_files();
+        }
         let ids: Vec<TabId> = self
             .model
             .ws()
@@ -699,6 +731,32 @@ impl App {
                 && self.titles.get(&id) != Some(&name)
             {
                 self.titles.insert(id, name);
+                self.dirty = true;
+            }
+        }
+    }
+
+    /// Looks at the disk for the tree on screen and the visible file; the hidden files are
+    /// looked at when shown.
+    fn poll_files(&mut self) {
+        if self.model.sidebar_visible {
+            let dir = self.model.ws().dir.clone();
+            if let Some(t) = self.trees.get_mut(&dir)
+                && t.refresh()
+            {
+                if let Some(sf) = &mut self.side_focus
+                    && sf.list == SideList::Files
+                {
+                    sf.sel = sf.sel.min(t.rows.len().saturating_sub(1));
+                }
+                self.dirty = true;
+            }
+        }
+        for tab in &self.model.ws().tabs {
+            if let TabKind::File(_) = tab.kind
+                && let Some(Body::File(v)) = self.bodies.get_mut(&tab.id)
+                && v.poll()
+            {
                 self.dirty = true;
             }
         }
@@ -812,7 +870,12 @@ impl App {
             }
             Command::FocusWorkspaces => self.focus_side(SideList::Workspaces, self.model.active),
             Command::FocusSessions => self.focus_side(SideList::Sessions, 0),
-            Command::FocusFiles => self.focus_side(SideList::Files, 0),
+            Command::FocusFiles => {
+                let tree = self.tree_mut();
+                tree.refresh();
+                let sel = tree.sel.min(tree.rows.len().saturating_sub(1));
+                self.focus_side(SideList::Files, sel);
+            }
             Command::Scroll => {
                 if matches!(self.visible_body(), Some(Body::Proc(_))) {
                     self.scroll_mode = true;
@@ -873,12 +936,94 @@ impl App {
                     _ => {}
                 }
             }
-            Focus::Content(Content::File) => {}
+            Focus::Content(Content::File) => self.file_key(k),
             _ => {}
         }
     }
 
+    fn file_key(&mut self, k: KeyEvent) {
+        let Some(id) = self.model.visible_id() else {
+            return;
+        };
+        let page = self.content_rect().height as usize;
+        let Some(Body::File(v)) = self.bodies.get_mut(&id) else {
+            return;
+        };
+        let was_modified = v.modified();
+        let out = v.key(&k.key, &mut self.register, page);
+        if v.modified() != was_modified {
+            // The tab title shows [+].
+            self.dirty = true;
+        }
+        self.file_outcome(id, out);
+    }
+
+    fn file_outcome(&mut self, id: TabId, out: Outcome) {
+        let Some(Body::File(v)) = self.bodies.get_mut(&id) else {
+            return;
+        };
+        match out {
+            Outcome::None => {}
+            Outcome::Message(m) => self.status = Some(m),
+            Outcome::Write { force } => {
+                if let Err(e) = v.write(force) {
+                    self.status = Some(e);
+                }
+            }
+            Outcome::Reload => {
+                if let Err(e) = v.reload() {
+                    self.status = Some(e);
+                }
+            }
+            Outcome::Quit { force } => {
+                if v.modified() && !force {
+                    self.status = Some("unsaved changes - :w to save, :q! to discard".into());
+                } else {
+                    self.close_tab_now(id);
+                }
+            }
+            Outcome::WriteQuit => match v.write(false) {
+                Ok(()) => self.close_tab_now(id),
+                Err(e) => self.status = Some(e),
+            },
+        }
+    }
+
+    /// Opens `path` in a file tab of the active workspace, or shows the tab that holds it.
+    fn open_file(&mut self, path: PathBuf) {
+        let held = self
+            .model
+            .ws()
+            .tabs
+            .iter()
+            .find(|t| t.kind == TabKind::File(path.clone()))
+            .map(|t| t.id);
+        if let Some(id) = held {
+            self.model.show_tab(id);
+            self.side_focus = None;
+            self.after_switch();
+            return;
+        }
+        match FileView::open(&path) {
+            Ok(v) => {
+                let dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
+                let id = self.model.add_tab(TabKind::File(path), dir);
+                self.bodies.insert(id, Body::File(v));
+                self.side_focus = None;
+                self.after_switch();
+            }
+            Err(e) => self.status = Some(e),
+        }
+    }
+
     fn focused_paste(&mut self, focus: Focus, p: Vec<u8>) {
+        if focus == Focus::Content(Content::File)
+            && let Some(id) = self.model.visible_id()
+            && let Some(Body::File(v)) = self.bodies.get_mut(&id)
+        {
+            v.paste(&String::from_utf8_lossy(&p));
+            return;
+        }
         if focus == Focus::Modal
             && let Some(Modal::Prompt { value, error, .. }) = &mut self.modal
         {
@@ -1024,9 +1169,33 @@ impl App {
                         return;
                     }
                 }
-                SideList::Files => {}
+                SideList::Files => return self.tree_key(sf, k),
             },
         }
+        if sf.list == SideList::Files {
+            self.tree_mut().sel = sf.sel;
+        }
+        self.side_focus = Some(sf);
+    }
+
+    fn tree_key(&mut self, mut sf: SideFocus, k: KeyEvent) {
+        let tree = self.tree_mut();
+        match k.key {
+            Key::Char('I') => tree.toggle_ignored(),
+            Key::Char('h') | Key::Left => sf.sel = tree.close_or_parent(sf.sel),
+            Key::Char('l') | Key::Right | Key::Enter => match tree.entry(sf.sel).cloned() {
+                Some(e) if e.is_dir => tree.open_dir(sf.sel),
+                Some(e) if k.key == Key::Enter => {
+                    tree.sel = sf.sel;
+                    return self.open_file(e.path);
+                }
+                _ => {}
+            },
+            _ => {}
+        }
+        let tree = self.tree_mut();
+        sf.sel = sf.sel.min(tree.rows.len().saturating_sub(1));
+        tree.sel = sf.sel;
         self.side_focus = Some(sf);
     }
 
@@ -1278,7 +1447,16 @@ impl App {
         self.dirty = true;
     }
 
-    fn open_file_body(&mut self, _id: TabId, _path: &Path) {}
+    fn open_file_body(&mut self, id: TabId, path: &Path) {
+        let v = match FileView::open(path) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status = Some(e);
+                FileView::missing(path)
+            }
+        };
+        self.bodies.insert(id, Body::File(v));
+    }
 
     fn shutdown(&mut self) {
         self.save_layout_now();

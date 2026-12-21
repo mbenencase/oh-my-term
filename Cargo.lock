@@ -1054,6 +1054,7 @@ dependencies = [
  "signal-hook 0.4.6",
  "syntect",
  "tempfile",
+ "unicode-width",
  "uuid",
 ]
 
