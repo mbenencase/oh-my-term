@@ -12,8 +12,20 @@ fn layout_file(env: &Env) -> PathBuf {
     env.state().join("oh-my-term/layout.json")
 }
 
+/// The saved layout; it is written off the UI thread, so it may take a moment to appear.
 fn layout(env: &Env) -> Value {
-    serde_json::from_str(&std::fs::read_to_string(layout_file(env)).unwrap()).unwrap()
+    serde_json::from_slice(&saved(env)).unwrap()
+}
+
+fn saved(env: &Env) -> Vec<u8> {
+    let deadline = std::time::Instant::now() + Duration::from_secs(3);
+    loop {
+        match std::fs::read(layout_file(env)) {
+            Ok(b) => return b,
+            Err(e) if std::time::Instant::now() > deadline => panic!("no layout saved: {e}"),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
 }
 
 fn status(omt: &Omt) -> String {
@@ -161,7 +173,7 @@ fn c42_second_instance_never_saves() {
     let env = Env::new();
     let mut first = Omt::start(&env);
     first.ready();
-    let before = std::fs::read(layout_file(&env)).unwrap();
+    let before = saved(&env);
     let mut second = Omt::start(&env);
     second.ready();
     assert!(

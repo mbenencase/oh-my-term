@@ -512,7 +512,6 @@ fn real_claude_reports_its_state() {
             rows: 40,
             cwd: Some(Path::new(env!("CARGO_MANIFEST_DIR"))),
             env: vec![("HOME", home)],
-            ..Default::default()
         },
     );
     omt.ready();

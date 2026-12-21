@@ -14,6 +14,7 @@ use crate::claude::{self, Received, Restart};
 use crate::editor::{Outcome, Register};
 use crate::files::Tree;
 use crate::fileview::FileView;
+use crate::hostmodes::{self, HostModes, Mouse};
 use crate::hostterm;
 use crate::input::{InputEvent, InputParser, Key, KeyEvent};
 use crate::keys::{Command, Content, Focus, Route, Router, describe};
@@ -106,6 +107,9 @@ pub struct App {
     recovery_dir: PathBuf,
     /// File tabs whose recovery question is still to be asked.
     to_recover: Vec<TabId>,
+    /// The keyboard and mouse modes the host terminal is in.
+    host: HostModes,
+    host_out: Vec<u8>,
 }
 
 /// Appends a line to the file `OMT_TRACE` names, for debugging tests.
@@ -161,6 +165,8 @@ pub fn run() -> Result<()> {
         ticks: 0,
         recovery_dir: recovery::dir(&state_dir),
         to_recover: vec![],
+        host: HostModes::default(),
+        host_out: vec![],
     };
     let loaded = if lock.is_some() {
         layout::load(&state_dir)
@@ -300,6 +306,14 @@ impl App {
             }
             if self.quit {
                 return Ok(());
+            }
+            self.sync_host();
+            if !self.host_out.is_empty() {
+                use std::io::Write;
+                let out = std::mem::take(&mut self.host_out);
+                let w = terminal.backend_mut();
+                w.write_all(&out)?;
+                w.flush()?;
             }
             if self.dirty && last_draw.elapsed() >= FRAME {
                 terminal.draw(|f| ui::draw(f, self))?;
@@ -725,7 +739,7 @@ impl App {
 
     fn tick(&mut self) {
         self.ticks += 1;
-        if self.ticks % 2 == 0 {
+        if self.ticks.is_multiple_of(2) {
             self.poll_files();
         }
         let ids: Vec<TabId> = self
@@ -803,7 +817,61 @@ impl App {
             Route::Unknown(k) => self.status = Some(format!("unknown key: ctrl+b {k}")),
             Route::Focused(k) => self.focused_key(focus, k),
             Route::FocusedPaste(p) => self.focused_paste(focus, p),
+            Route::Mouse(m) => self.mouse(m),
             Route::Prefix | Route::Drop => {}
+        }
+    }
+
+    /// Puts the host in the keyboard and mouse modes the visible program asked for.
+    fn sync_host(&mut self) {
+        let child = match self.visible_body() {
+            Some(Body::Proc(p)) if p.pty.is_some() => Some(p.screen.modes()),
+            _ => None,
+        };
+        let want = hostmodes::wanted(child);
+        if want != self.host {
+            trace(|| format!("host modes {:?} -> {want:?}", self.host));
+            self.host_out.extend(hostmodes::transition(self.host, want));
+            self.host = want;
+        }
+    }
+
+    /// A host mouse event: to the program when it asked for the mouse, else the wheel scrolls.
+    fn mouse(&mut self, m: Mouse) {
+        let area = self.content_rect();
+        let Some(id) = self.model.visible_id() else {
+            return;
+        };
+        let wheel = m.is_wheel() && m.press && hostmodes::inside(area, m.x, m.y);
+        match self.bodies.get_mut(&id) {
+            Some(Body::Proc(p)) => {
+                let modes = p.screen.modes();
+                if modes.mouse > 0 && !self.scroll_mode {
+                    if let Some(pty) = p.pty.as_mut()
+                        && let Some(bytes) = hostmodes::encode(&m, area, modes)
+                    {
+                        pty.write(&bytes);
+                    }
+                    return;
+                }
+                if wheel {
+                    p.screen.scroll(if m.wheel_up() { 3 } else { -3 });
+                    self.scroll_mode = p.screen.display_offset() > 0;
+                    if self.scroll_mode {
+                        self.side_focus = None;
+                    }
+                    self.dirty = true;
+                }
+            }
+            Some(Body::File(v)) if wheel => {
+                let page = area.height as usize;
+                let k = if m.wheel_up() { Key::Up } else { Key::Down };
+                for _ in 0..3 {
+                    v.key(&k, &mut self.register, page);
+                }
+                self.dirty = true;
+            }
+            _ => {}
         }
     }
 

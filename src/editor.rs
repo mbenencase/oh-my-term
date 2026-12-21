@@ -42,6 +42,9 @@ pub enum Outcome {
     Message(String),
 }
 
+/// Start and end of a selection (line, character), and whether it takes whole lines.
+pub type Selection = ((usize, usize), (usize, usize), bool);
+
 #[derive(Clone)]
 struct Snap {
     lines: Vec<Line>,
@@ -148,7 +151,7 @@ impl Editor {
         String::from_utf8(self.buf.to_bytes()).unwrap_or_default()
     }
 
-    pub fn selection(&self) -> Option<((usize, usize), (usize, usize), bool)> {
+    pub fn selection(&self) -> Option<Selection> {
         match self.mode {
             Mode::Visual | Mode::VisualLine => {
                 let a = self.anchor;
@@ -523,12 +526,12 @@ impl Editor {
     // ---- normal and visual mode ----
 
     fn normal_key(&mut self, k: &Key, reg: &mut Register) -> Outcome {
-        if let Key::Char(c @ '0'..='9') = k {
-            if *c != '0' || self.count.is_some() {
-                let d = *c as usize - '0' as usize;
-                self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
-                return Outcome::None;
-            }
+        if let Key::Char(c @ '0'..='9') = k
+            && (*c != '0' || self.count.is_some())
+        {
+            let d = *c as usize - '0' as usize;
+            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            return Outcome::None;
         }
         if *k == Key::Esc {
             self.count = None;

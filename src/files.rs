@@ -160,11 +160,12 @@ impl Tree {
 
     /// `h`: closes an open directory, or moves to the parent's row. Returns the new selection.
     pub fn close_or_parent(&mut self, i: usize) -> usize {
-        if let Some(e) = self.entry(i).cloned() {
-            if e.is_dir && self.open.remove(&e.path) {
-                self.refresh();
-                return i;
-            }
+        if let Some(e) = self.entry(i).cloned()
+            && e.is_dir
+            && self.open.remove(&e.path)
+        {
+            self.refresh();
+            return i;
         }
         let depth = self.rows.get(i).map_or(0, |r| r.depth);
         if depth == 0 {

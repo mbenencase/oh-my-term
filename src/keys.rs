@@ -59,6 +59,7 @@ pub enum Route {
     /// `ctrl+b` was pressed; waiting for the next key.
     Prefix,
     Drop,
+    Mouse(crate::hostmodes::Mouse),
 }
 
 #[derive(Default)]
@@ -72,11 +73,28 @@ impl Router {
     }
 
     pub fn route(&mut self, focus: Focus, ev: &InputEvent) -> Route {
+        if let InputEvent::Mouse(m) = ev {
+            return if focus == Focus::Modal {
+                Route::Drop
+            } else {
+                Route::Mouse(m.clone())
+            };
+        }
+        // A key let go goes only to a program, and never one let go while the prefix waits.
+        if let InputEvent::Key(k) = ev
+            && k.key == Key::Release
+        {
+            return match focus {
+                Focus::Content(Content::Process) if !self.prefix => Route::Process(k.raw.clone()),
+                _ => Route::Drop,
+            };
+        }
         if focus == Focus::Modal {
             self.prefix = false;
             return match ev {
                 InputEvent::Key(k) => Route::Focused(k.clone()),
                 InputEvent::Paste(p) => Route::FocusedPaste(p.clone()),
+                InputEvent::Mouse(_) => Route::Drop,
             };
         }
         if self.prefix {
@@ -109,6 +127,7 @@ impl Router {
                 Focus::Content(Content::File) => Route::FocusedPaste(p.clone()),
                 _ => Route::Drop,
             },
+            InputEvent::Mouse(_) => Route::Drop,
         }
     }
 }
@@ -181,6 +200,26 @@ mod tests {
     }
 
     const PROC: Focus = Focus::Content(Content::Process);
+
+    #[test]
+    fn kitty_prefix_and_releases() {
+        // ctrl+b pressed and let go, then c pressed and let go.
+        let routes = route_all(PROC, b"\x1b[98;5u\x1b[98;5:3uc\x1b[99;1:3u\x1b[13;2u");
+        assert_eq!(routes[0], Route::Prefix);
+        assert_eq!(routes[1], Route::Drop, "a release while the prefix waits");
+        assert_eq!(routes[2], Route::Command(Command::NewTab));
+        assert_eq!(routes[3], Route::Process(b"\x1b[99;1:3u".to_vec()));
+        assert_eq!(routes[4], Route::Process(b"\x1b[13;2u".to_vec()));
+        let file = route_all(Focus::Content(Content::File), b"\x1b[106;1:3u");
+        assert_eq!(file, vec![Route::Drop]);
+    }
+
+    #[test]
+    fn mouse_routes() {
+        let m = b"\x1b[<0;1;1M";
+        assert!(matches!(route_all(PROC, m)[0], Route::Mouse(_)));
+        assert_eq!(route_all(Focus::Modal, m), vec![Route::Drop]);
+    }
 
     #[test]
     fn process_gets_keys_unchanged() {

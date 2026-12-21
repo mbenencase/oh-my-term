@@ -14,6 +14,7 @@ pub fn enter() -> std::io::Result<()> {
     ACTIVE.store(true, Ordering::SeqCst);
     let mut out = std::io::stdout();
     out.write_all(ENTER)?;
+    out.write_all(crate::hostmodes::ENTER)?;
     out.flush()?;
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -27,6 +28,7 @@ pub fn enter() -> std::io::Result<()> {
 pub fn restore() {
     if ACTIVE.swap(false, Ordering::SeqCst) {
         let mut out = std::io::stdout();
+        let _ = out.write_all(crate::hostmodes::LEAVE);
         let _ = out.write_all(LEAVE);
         let _ = out.flush();
         let _ = crossterm::terminal::disable_raw_mode();

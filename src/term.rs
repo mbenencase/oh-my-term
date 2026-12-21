@@ -65,6 +65,7 @@ impl Screen {
         let listener = Listener::default();
         let config = Config {
             scrolling_history: SCROLLBACK,
+            kitty_keyboard: true,
             ..Config::default()
         };
         let size = Size {
@@ -99,6 +100,38 @@ impl Screen {
 
     pub fn bracketed_paste(&self) -> bool {
         self.term.mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// The keyboard and mouse modes the program asked for.
+    pub fn modes(&self) -> crate::hostmodes::ChildModes {
+        let m = self.term.mode();
+        let mut kitty = 0u8;
+        for (bit, flag) in [
+            (TermMode::DISAMBIGUATE_ESC_CODES, 1),
+            (TermMode::REPORT_EVENT_TYPES, 2),
+            (TermMode::REPORT_ALTERNATE_KEYS, 4),
+            (TermMode::REPORT_ALL_KEYS_AS_ESC, 8),
+            (TermMode::REPORT_ASSOCIATED_TEXT, 16),
+        ] {
+            if m.contains(bit) {
+                kitty |= flag;
+            }
+        }
+        let mouse = if m.contains(TermMode::MOUSE_MOTION) {
+            1003
+        } else if m.contains(TermMode::MOUSE_DRAG) {
+            1002
+        } else if m.contains(TermMode::MOUSE_REPORT_CLICK) {
+            1000
+        } else {
+            0
+        };
+        crate::hostmodes::ChildModes {
+            kitty,
+            mouse,
+            sgr: m.contains(TermMode::SGR_MOUSE),
+            utf8: m.contains(TermMode::UTF8_MOUSE),
+        }
     }
 
     pub fn title(&self) -> Option<String> {
@@ -302,6 +335,27 @@ mod bench {
             s.advance(&chunk);
         }
         eprintln!("100MB parsed in {:?}", t.elapsed());
+    }
+}
+
+#[cfg(test)]
+mod modes {
+    #[test]
+    fn records_what_the_program_asked() {
+        let mut s = super::Screen::new(20, 3);
+        assert_eq!(s.modes(), Default::default());
+        let reply = s.advance(b"\x1b[>5u\x1b[?1002h\x1b[?1006h\x1b[?u");
+        let m = s.modes();
+        assert_eq!((m.kitty, m.mouse, m.sgr, m.utf8), (5, 1002, true, false));
+        assert_eq!(reply, b"\x1b[?5u", "the flags query is answered");
+        s.advance(b"\x1b[<u\x1b[?1002l");
+        assert_eq!(
+            s.modes(),
+            crate::hostmodes::ChildModes {
+                sgr: true,
+                ..Default::default()
+            }
+        );
     }
 }
 

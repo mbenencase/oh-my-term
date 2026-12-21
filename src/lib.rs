@@ -7,6 +7,7 @@ pub mod editor;
 pub mod files;
 pub mod fileview;
 pub mod highlight;
+pub mod hostmodes;
 pub mod hostterm;
 pub mod input;
 pub mod keys;

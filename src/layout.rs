@@ -126,13 +126,18 @@ pub fn save(dir: &Path, layout: &Layout) -> std::io::Result<()> {
 /// waiting to be written is kept; `finish` writes the last one and waits for it.
 pub struct Saver {
     tx: Option<crossbeam_channel::Sender<Layout>>,
-    handle: Option<std::thread::JoinHandle<()>>,
+    done: crossbeam_channel::Receiver<()>,
 }
+
+/// How long quitting waits for the last layout to reach the disk. A write cut short leaves the
+/// previous layout in place: it goes to a temporary file that is renamed only when complete.
+const FINISH_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl Saver {
     pub fn new(dir: PathBuf) -> Saver {
         let (tx, rx) = crossbeam_channel::unbounded::<Layout>();
-        let handle = std::thread::Builder::new()
+        let (done_tx, done) = crossbeam_channel::bounded::<()>(1);
+        let _ = std::thread::Builder::new()
             .name("layout-saver".into())
             .spawn(move || {
                 while let Ok(mut l) = rx.recv() {
@@ -141,12 +146,9 @@ impl Saver {
                     }
                     let _ = save(&dir, &l);
                 }
-            })
-            .ok();
-        Saver {
-            tx: Some(tx),
-            handle,
-        }
+                let _ = done_tx.send(());
+            });
+        Saver { tx: Some(tx), done }
     }
 
     pub fn save(&self, l: Layout) {
@@ -155,13 +157,15 @@ impl Saver {
         }
     }
 
-    /// Writes `l` after anything queued, and returns once it is on disk.
+    /// Writes `l` after anything queued, and returns once it is on disk or `FINISH_WAIT` passed.
     pub fn finish(&mut self, l: Layout) {
+        self.finish_within(l, FINISH_WAIT);
+    }
+
+    pub fn finish_within(&mut self, l: Layout, wait: std::time::Duration) {
         self.save(l);
         self.tx = None;
-        if let Some(h) = self.handle.take() {
-            let _ = h.join();
-        }
+        let _ = self.done.recv_timeout(wait);
     }
 }
 
@@ -254,7 +258,7 @@ mod tests {
         }
         l.active_workspace = 0;
         l.sidebar_visible = false;
-        saver.finish(l.clone());
+        saver.finish_within(l.clone(), std::time::Duration::from_secs(60));
         match load(dir.path()) {
             Loaded::Ok(got) => assert_eq!(got, l),
             _ => panic!("not saved"),

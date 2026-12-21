@@ -208,6 +208,11 @@ impl Omt {
         buf
     }
 
+    /// The keyboard and mouse modes omt put the host terminal in.
+    pub fn host_modes(&self) -> oh_my_term::hostmodes::ChildModes {
+        self.screen.lock().unwrap().modes()
+    }
+
     pub fn raw_len(&self) -> usize {
         self.raw.lock().unwrap().len()
     }
@@ -261,7 +266,11 @@ impl Omt {
                 return st.exit_code();
             }
             if Instant::now() > deadline {
-                panic!("omt did not exit; screen:\n{}", self.text());
+                panic!(
+                    "omt did not exit; threads: {}; screen:\n{}",
+                    self.threads(),
+                    self.text()
+                );
             }
             std::thread::sleep(Duration::from_millis(20));
         }

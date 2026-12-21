@@ -22,6 +22,9 @@ pub enum Key {
     PageDown,
     Delete,
     Insert,
+    /// A key let go, reported by the kitty keyboard protocol. Only a program that asked for it
+    /// gets it.
+    Release,
     Other,
 }
 
@@ -36,6 +39,7 @@ pub enum InputEvent {
     Key(KeyEvent),
     /// Text between bracketed-paste markers, markers removed.
     Paste(Vec<u8>),
+    Mouse(crate::hostmodes::Mouse),
 }
 
 const PASTE_START: &[u8] = b"\x1b[200~";
@@ -186,6 +190,15 @@ fn decode_csi(b: &[u8]) -> Step {
             if raw == PASTE_START {
                 return Step::StartPaste(i + 1);
             }
+            if params.first() == Some(&b'<') && (x == b'M' || x == b'm') {
+                return match sgr_mouse(&params[1..], x == b'M') {
+                    Some(m) => Step::Event(InputEvent::Mouse(m), i + 1),
+                    None => Step::Event(key(Key::Other, raw), i + 1),
+                };
+            }
+            if x == b'u' {
+                return Step::Event(key(kitty_key(params), raw), i + 1);
+            }
             let first: Option<u32> = std::str::from_utf8(params)
                 .ok()
                 .and_then(|p| p.split(';').next())
@@ -218,6 +231,67 @@ fn decode_csi(b: &[u8]) -> Step {
         i += 1;
     }
     Step::Incomplete
+}
+
+fn sgr_mouse(params: &[u8], press: bool) -> Option<crate::hostmodes::Mouse> {
+    let s = std::str::from_utf8(params).ok()?;
+    let mut it = s.split(';').map(|p| p.parse::<u16>().ok());
+    let (button, x, y) = (it.next()??, it.next()??, it.next()??);
+    Some(crate::hostmodes::Mouse {
+        button,
+        x: x.saturating_sub(1),
+        y: y.saturating_sub(1),
+        press,
+    })
+}
+
+/// A key in the kitty keyboard protocol: `CSI code[:shifted[:base]] ; mods[:event] ; text u`.
+fn kitty_key(params: &[u8]) -> Key {
+    let Ok(s) = std::str::from_utf8(params) else {
+        return Key::Other;
+    };
+    let mut fields = s.split(';');
+    let mut codes = fields.next().unwrap_or("").split(':');
+    let Some(code) = codes.next().and_then(|c| c.parse::<u32>().ok()) else {
+        return Key::Other;
+    };
+    let shifted = codes.next().and_then(|c| c.parse::<u32>().ok());
+    let mut m = fields.next().unwrap_or("1").split(':');
+    let mods = m
+        .next()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1)
+        .saturating_sub(1);
+    if m.next() == Some("3") {
+        return Key::Release;
+    }
+    let (shift, alt, ctrl) = (mods & 1 != 0, mods & 2 != 0, mods & 4 != 0);
+    match code {
+        27 => return Key::Esc,
+        13 => return Key::Enter,
+        9 if shift => return Key::BackTab,
+        9 => return Key::Tab,
+        127 => return Key::Backspace,
+        _ => {}
+    }
+    let Some(base) = char::from_u32(code).filter(|c| !c.is_control() && code < 57344) else {
+        return Key::Other;
+    };
+    if ctrl && !alt {
+        return match base {
+            'a'..='z' => Key::Ctrl(base),
+            ' ' => Key::Ctrl(' '),
+            _ => Key::Other,
+        };
+    }
+    let c = if shift {
+        shifted
+            .and_then(char::from_u32)
+            .unwrap_or_else(|| base.to_ascii_uppercase())
+    } else {
+        base
+    };
+    if alt { Key::Alt(c) } else { Key::Char(c) }
 }
 
 fn decode_plain(b: &[u8]) -> Step {
@@ -255,6 +329,51 @@ fn decode_plain(b: &[u8]) -> Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kitty_keys() {
+        let mut p = InputParser::new();
+        let k = keys(&p.feed(b"\x1b[98;5u\x1b[13;2u\x1b[27u\x1b[97u\x1b[97;2u\x1b[97:65;2u\x1b[98;5:3u\x1b[120;3u\x1b[9;2u"));
+        assert_eq!(
+            k,
+            [
+                Key::Ctrl('b'),
+                Key::Enter,
+                Key::Esc,
+                Key::Char('a'),
+                Key::Char('A'),
+                Key::Char('A'),
+                Key::Release,
+                Key::Alt('x'),
+                Key::BackTab,
+            ]
+        );
+        let evs = p.feed(b"\x1b[13;2u");
+        assert!(matches!(&evs[0], InputEvent::Key(k) if k.raw == b"\x1b[13;2u"));
+    }
+
+    #[test]
+    fn sgr_mouse_events() {
+        let mut p = InputParser::new();
+        let evs = p.feed(b"\x1b[<0;10;5M\x1b[<64;1;1m");
+        assert_eq!(
+            evs,
+            [
+                InputEvent::Mouse(crate::hostmodes::Mouse {
+                    button: 0,
+                    x: 9,
+                    y: 4,
+                    press: true
+                }),
+                InputEvent::Mouse(crate::hostmodes::Mouse {
+                    button: 64,
+                    x: 0,
+                    y: 0,
+                    press: false
+                }),
+            ]
+        );
+    }
 
     fn keys(evs: &[InputEvent]) -> Vec<Key> {
         evs.iter()

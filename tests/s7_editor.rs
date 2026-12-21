@@ -246,6 +246,7 @@ fn c61_no_keeps_the_disk_text() {
     let mut omt = Omt::start(&env);
     omt.wait_for("Recover unsaved changes to a.txt", 5);
     omt.keys(&[b"n"]);
+    omt.wait_gone("Recover unsaved", 3);
     omt.wait_for("1 abc", 3);
     assert!(!tab_bar(&omt).contains("[+]"));
     assert!(recovery_files(&env).is_empty());
