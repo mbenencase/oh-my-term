@@ -4,7 +4,7 @@ use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::app::{App, Body, Modal, SideList};
 use crate::claude::ClaudeState;
@@ -104,7 +104,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, r: Rect) {
     let third = (r.height / 3).max(3);
     let ws_h = (app.model.workspaces.len() as u16 + 2).clamp(3, third);
     let sessions = app.model.claude_tabs();
-    let ss_h = (sessions.len().max(1) as u16 + 2).clamp(3, third);
+    let ss_h = (sessions.len().max(2) as u16 + 2).clamp(3, third.max(4));
     let ws_r = Rect::new(r.x, r.y, r.width, ws_h.min(r.height));
     let ss_r = Rect::new(
         r.x,
@@ -205,6 +205,7 @@ fn draw_sidebar(f: &mut Frame, app: &App, r: Rect) {
             sel_for(focus, SideList::Sessions, sel),
             ss_r.height,
         ))
+        .wrap(Wrap { trim: false })
         .block(block("Claude", focus == Some(SideList::Sessions))),
         ss_r,
     );
