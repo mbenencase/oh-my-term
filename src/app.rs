@@ -15,6 +15,7 @@ use crate::editor::FileView;
 use crate::hostterm;
 use crate::input::{InputEvent, InputParser, Key, KeyEvent};
 use crate::keys::{Command, Content, Focus, Route, Router, describe};
+use crate::layout;
 use crate::model::{ClaudeTab, Model, Tab, TabId, TabKind, TabStatus, basename};
 use crate::pty::{Pty, PtyEvent, Spec, process_cwd, process_name, session_jobs, which};
 use crate::term::Screen;
@@ -85,6 +86,8 @@ pub struct App {
     status: Option<String>,
     note: Option<String>,
     titles: HashMap<TabId, String>,
+    state_dir: PathBuf,
+    lock: Option<layout::Lock>,
     size: (u16, u16),
     pty_tx: Sender<PtyEvent>,
     socket: Option<claude::Socket>,
@@ -101,6 +104,8 @@ pub fn run() -> Result<()> {
     let (sig_tx, sig_rx) = unbounded();
 
     let socket = claude::listen(&claude::socket_dir(), hook_tx).ok();
+    let state_dir = layout::state_dir();
+    let lock = layout::lock(&state_dir);
     hostterm::enter()?;
     spawn_input(input_tx, sig_tx.clone());
     spawn_signals(sig_tx)?;
@@ -115,6 +120,8 @@ pub fn run() -> Result<()> {
         status: None,
         note: None,
         titles: HashMap::new(),
+        state_dir: state_dir.clone(),
+        lock: None,
         size: hostterm::size(),
         pty_tx,
         socket,
@@ -122,8 +129,25 @@ pub fn run() -> Result<()> {
         quit: false,
         dirty: true,
     };
-    app.model.sidebar_visible = false;
-    app.new_shell(cwd);
+    let loaded = if lock.is_some() {
+        layout::load(&state_dir)
+    } else {
+        app.note =
+            Some("another oh-my-term is running - this window's layout will not be saved".into());
+        layout::Loaded::None
+    };
+    app.lock = lock;
+    match loaded {
+        layout::Loaded::Ok(l) if !l.workspaces.is_empty() => app.restore(l),
+        other => {
+            if let layout::Loaded::SetAside(name) = other {
+                app.status = Some(format!("saved layout was unreadable - kept as {name}"));
+            }
+            app.model.sidebar_visible = false;
+            app.new_shell(cwd);
+            app.save_layout();
+        }
+    }
 
     let backend = CrosstermBackend::new(BufWriter::with_capacity(1 << 16, std::io::stdout()));
     let mut terminal = Terminal::new(backend)?;
@@ -354,17 +378,21 @@ impl App {
 
     pub fn new_shell(&mut self, cwd: PathBuf) {
         let id = self.model.add_tab(TabKind::Shell, cwd.clone());
+        let spec = self.shell_spec(cwd);
+        self.attach_process(id, &spec);
+    }
+
+    fn shell_spec(&self, cwd: PathBuf) -> Spec {
         let shell = std::env::var("SHELL")
             .ok()
             .filter(|s| !s.is_empty())
             .unwrap_or_else(|| "/bin/sh".into());
-        let spec = Spec {
+        Spec {
             program: shell,
             args: vec![],
             cwd,
             env: vec![("OMT_SOCKET".into(), self.socket_path())],
-        };
-        self.attach_process(id, &spec);
+        }
     }
 
     fn attach_process(&mut self, id: TabId, spec: &Spec) {
@@ -1062,7 +1090,166 @@ impl App {
 
     // ---- layout ----
 
-    fn save_layout(&mut self) {}
+    fn save_layout(&mut self) {
+        if self.lock.is_none() {
+            return;
+        }
+        let l = self.to_layout();
+        let _ = layout::save(&self.state_dir, &l);
+    }
+
+    fn to_layout(&self) -> layout::Layout {
+        let workspaces = self
+            .model
+            .workspaces
+            .iter()
+            .map(|w| layout::SavedWorkspace {
+                name: w.name.clone(),
+                dir: w.dir.clone(),
+                active_tab: w.active,
+                tabs: w
+                    .tabs
+                    .iter()
+                    .map(|t| match &t.kind {
+                        TabKind::Shell => {
+                            let live = match self.bodies.get(&t.id) {
+                                Some(Body::Proc(p)) => p.pty.as_ref().and_then(shell_cwd),
+                                _ => None,
+                            };
+                            layout::SavedTab::Shell {
+                                cwd: live.unwrap_or_else(|| t.cwd.clone()),
+                            }
+                        }
+                        TabKind::Claude(c) => layout::SavedTab::Claude {
+                            cwd: t.cwd.clone(),
+                            session_id: c.session_id.clone(),
+                            has_conversation: c.has_conversation,
+                        },
+                        TabKind::File(p) => layout::SavedTab::File { path: p.clone() },
+                    })
+                    .collect(),
+            })
+            .collect();
+        layout::Layout {
+            version: layout::VERSION,
+            active_workspace: self.model.active,
+            sidebar_visible: self.model.sidebar_visible,
+            workspaces,
+        }
+    }
+
+    /// Rebuilds workspaces and tabs from a saved layout. Shells start again in their last
+    /// directory; Claude tabs come back ended, with no process; files reopen.
+    fn restore(&mut self, l: layout::Layout) {
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+        let mut notes: Vec<String> = vec![];
+        let mut workspaces = vec![];
+        let mut to_spawn: Vec<(TabId, PathBuf)> = vec![];
+        let mut files: Vec<(TabId, PathBuf)> = vec![];
+        let mut next: TabId = 1;
+        for sw in l.workspaces {
+            let mut tabs = vec![];
+            let mut active = sw.active_tab;
+            for (i, st) in sw.tabs.into_iter().enumerate() {
+                let id = next;
+                let pick_dir = |saved: &Path, notes: &mut Vec<String>| -> PathBuf {
+                    if saved.is_dir() {
+                        return saved.to_path_buf();
+                    }
+                    notes.push(format!("directory gone: {}", saved.display()));
+                    if sw.dir.is_dir() {
+                        sw.dir.clone()
+                    } else {
+                        home.clone()
+                    }
+                };
+                let tab = match st {
+                    layout::SavedTab::Shell { cwd } => {
+                        let cwd = pick_dir(&cwd, &mut notes);
+                        to_spawn.push((id, cwd.clone()));
+                        Tab {
+                            id,
+                            kind: TabKind::Shell,
+                            cwd,
+                        }
+                    }
+                    layout::SavedTab::Claude {
+                        cwd,
+                        session_id,
+                        has_conversation,
+                    } => {
+                        let cwd = pick_dir(&cwd, &mut notes);
+                        let mut c = ClaudeTab::new(session_id);
+                        c.has_conversation = has_conversation;
+                        claude::process_exited(&mut c);
+                        Tab {
+                            id,
+                            kind: TabKind::Claude(c),
+                            cwd,
+                        }
+                    }
+                    layout::SavedTab::File { path } => {
+                        if !path.is_file() {
+                            notes.push(format!("file gone: {}", path.display()));
+                            if active > tabs.len() && i <= active {
+                                active -= 1;
+                            }
+                            continue;
+                        }
+                        files.push((id, path.clone()));
+                        Tab {
+                            id,
+                            kind: TabKind::File(path.clone()),
+                            cwd: path.parent().map(Path::to_path_buf).unwrap_or_default(),
+                        }
+                    }
+                };
+                next += 1;
+                tabs.push(tab);
+            }
+            let active = active.min(tabs.len().saturating_sub(1));
+            workspaces.push(crate::model::Workspace {
+                name: sw.name,
+                dir: sw.dir,
+                tabs,
+                active,
+            });
+        }
+        self.model = Model::from_workspaces(workspaces, l.active_workspace, l.sidebar_visible);
+        let r = self.content_rect();
+        for (id, tab) in self
+            .model
+            .workspaces
+            .iter()
+            .flat_map(|w| w.tabs.iter().map(|t| (t.id, t)))
+        {
+            if let TabKind::Claude(_) = tab.kind {
+                self.bodies.insert(
+                    id,
+                    Body::Proc(Box::new(Proc {
+                        pty: None,
+                        screen: Screen::new(r.width, r.height),
+                        spawned_at: Instant::now(),
+                    })),
+                );
+            }
+        }
+        for (id, cwd) in to_spawn {
+            let spec = self.shell_spec(cwd);
+            self.attach_process(id, &spec);
+        }
+        for (id, path) in files {
+            self.open_file_body(id, &path);
+        }
+        if !notes.is_empty() {
+            self.status = Some(notes.join("; "));
+        }
+        self.dirty = true;
+    }
+
+    fn open_file_body(&mut self, _id: TabId, _path: &Path) {}
 
     fn shutdown(&mut self) {
         self.save_layout();
