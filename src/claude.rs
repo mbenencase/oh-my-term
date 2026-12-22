@@ -114,9 +114,9 @@ pub fn reduce(tab: &mut ClaudeTab, ev: &HookEvent, visible: bool) {
             if let Some(id) = &ev.session_id
                 && *id != tab.session_id
             {
+                // /clear or /resume: the tab follows the new id. Whether a new conversation
+                // is offered depends on the tab ever having received a prompt (criterion 38).
                 tab.session_id = id.clone();
-                // A new id (/clear, /resume) has no prompt of its own yet.
-                tab.has_conversation = false;
             }
             tab.got_session_start = true;
             tab.state = Idle;
@@ -406,6 +406,25 @@ mod tests {
     }
     fn tab() -> ClaudeTab {
         ClaudeTab::new("a".into())
+    }
+
+    #[test]
+    fn a_new_id_after_a_prompt_is_resumed() {
+        let mut t = tab();
+        reduce(&mut t, &ev("SessionStart"), true);
+        reduce(&mut t, &ev("UserPromptSubmit"), true);
+        reduce(&mut t, &ev("Stop"), true);
+        let mut clear = ev("SessionStart");
+        clear.session_id = Some("b".into());
+        clear.source = Some("clear".into());
+        reduce(&mut t, &clear, true);
+        assert_eq!(t.session_id, "b");
+        process_exited(&mut t);
+        assert_eq!(restart_for(&t), Restart::Resume("b".into()));
+        assert_eq!(
+            ended_notice(&t),
+            "Claude session ended - press Enter to resume"
+        );
     }
 
     #[test]

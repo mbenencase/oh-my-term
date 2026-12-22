@@ -140,6 +140,17 @@ fn operators_from_the_criteria() {
     assert_eq!(run("foo bar baz", "d2w").text(), "baz");
     assert_eq!(run("foo bar baz", "2dw").text(), "baz");
     assert_eq!(run("foo bar", "cwX<esc>").text(), "X bar");
+    assert_eq!(
+        run("ab cd", "lcwX<esc>").text(),
+        "aX cd",
+        "cw on a word's last letter"
+    );
+    assert_eq!(run("ab cd ef", "c2wX<esc>").text(), "X ef");
+    assert_eq!(
+        run("ab  cd", "lllcwX<esc>").text(),
+        "ab Xcd",
+        "cw on a blank, like dw"
+    );
     assert_eq!(run("foo bar", "wD").text(), "foo ");
     assert_eq!(run("foo bar", "wCx<esc>").text(), "foo x");
     assert_eq!(run("abc", "2x").text(), "c");
@@ -225,6 +236,29 @@ fn commands() {
     assert_eq!(e.text(), "a\nb\nc");
     keys(&mut e, &mut r, ":ab<bs><esc>");
     assert!(e.cmdline.is_none());
+}
+
+#[test]
+fn huge_counts_return_at_once() {
+    let start = std::time::Instant::now();
+    for keys_typed in [
+        "99999999999999999999w",
+        "99999999999999999999b",
+        "99999999999999999999e",
+        "x99999999999999999999u",
+        "99999999999999999999<c-r>",
+        "yy99999p",
+        "99999999999999999999dd",
+        "99999999999999999999G",
+    ] {
+        let e = run("one two\nthree four\nfive", keys_typed);
+        assert!(e.buf.lines.len() <= 3 * (MAX_COUNT + 1), "{keys_typed}");
+    }
+    assert!(
+        start.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
 }
 
 #[test]

@@ -65,6 +65,8 @@ pub enum Route {
 #[derive(Default)]
 pub struct Router {
     prefix: bool,
+    /// Keys whose press went to the visible program and whose release is still to come.
+    pressed: std::collections::HashSet<String>,
 }
 
 impl Router {
@@ -80,15 +82,32 @@ impl Router {
                 Route::Mouse(m.clone())
             };
         }
-        // A key let go goes only to a program, and never one let go while the prefix waits.
+        // A key let go goes only to the program that got it pressed.
         if let InputEvent::Key(k) = ev
             && k.key == Key::Release
         {
+            let ours = crate::input::key_id(&k.raw).is_some_and(|id| self.pressed.remove(&id));
             return match focus {
-                Focus::Content(Content::Process) if !self.prefix => Route::Process(k.raw.clone()),
+                Focus::Content(Content::Process) if ours && !self.prefix => {
+                    Route::Process(k.raw.clone())
+                }
                 _ => Route::Drop,
             };
         }
+        let route = self.route_press(focus, ev);
+        match &route {
+            Route::Process(raw) => {
+                if let Some(id) = crate::input::key_id(raw) {
+                    self.pressed.insert(id);
+                }
+            }
+            Route::Command(_) => self.pressed.clear(),
+            _ => {}
+        }
+        route
+    }
+
+    fn route_press(&mut self, focus: Focus, ev: &InputEvent) -> Route {
         if focus == Focus::Modal {
             self.prefix = false;
             return match ev {
@@ -208,8 +227,22 @@ mod tests {
         assert_eq!(routes[0], Route::Prefix);
         assert_eq!(routes[1], Route::Drop, "a release while the prefix waits");
         assert_eq!(routes[2], Route::Command(Command::NewTab));
-        assert_eq!(routes[3], Route::Process(b"\x1b[99;1:3u".to_vec()));
+        assert_eq!(
+            routes[3],
+            Route::Drop,
+            "c went to the command, so does its release"
+        );
         assert_eq!(routes[4], Route::Process(b"\x1b[13;2u".to_vec()));
+        // A key typed into the program: its release follows it, once.
+        let typed = route_all(PROC, b"x\x1b[120;1:3u\x1b[120;1:3u");
+        assert_eq!(
+            typed,
+            vec![
+                Route::Process(b"x".to_vec()),
+                Route::Process(b"\x1b[120;1:3u".to_vec()),
+                Route::Drop
+            ]
+        );
         let file = route_all(Focus::Content(Content::File), b"\x1b[106;1:3u");
         assert_eq!(file, vec![Route::Drop]);
     }

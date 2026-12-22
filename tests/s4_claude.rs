@@ -459,8 +459,8 @@ fn c37_c38_ended_tabs_resume() {
         .find_map(|l| l.trim().strip_prefix("cleared "))
         .unwrap()
         .to_string();
-    std::thread::sleep(Duration::from_millis(200));
-    claude_cmd(&mut omt, "prompt");
+    // No prompt after /clear: the tab did receive one, so the new id is resumed.
+    wait_trace(&env, &format!("Some(\"{cleared}\")"), 1);
     omt.line("quit");
     wait_trace(&env, "exit tab 2", 2);
     omt.wait_for("Claude session ended - press Enter to resume", 5);

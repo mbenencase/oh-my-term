@@ -43,6 +43,9 @@ pub enum Outcome {
 }
 
 /// Start and end of a selection (line, character), and whether it takes whole lines.
+/// The largest count a command takes: a longer one would hold the editor for minutes.
+pub const MAX_COUNT: usize = 10_000;
+
 pub type Selection = ((usize, usize), (usize, usize), bool);
 
 #[derive(Clone)]
@@ -382,6 +385,19 @@ impl Editor {
         }
     }
 
+    /// The last character of the word under the cursor.
+    fn word_end_here(&self, from: (usize, usize)) -> (usize, usize) {
+        let c = self.cls(from);
+        let mut p = from;
+        while let Some(n) = self.fwd(p) {
+            if n.0 != p.0 || self.cls(n) != c {
+                break;
+            }
+            p = n;
+        }
+        p
+    }
+
     fn word_end_fwd(&self, from: (usize, usize)) -> (usize, usize) {
         let Some(mut p) = self.fwd(from) else {
             return from;
@@ -485,6 +501,9 @@ impl Editor {
                 let mut p = (y, x);
                 for i in 0..n {
                     let next = self.word_start_fwd(p);
+                    if next == p {
+                        break;
+                    }
                     // An operator stops at the end of the line the last word is on.
                     if for_op.is_some() && i == n - 1 && next.0 > p.0 {
                         p = (p.0, self.len(p.0));
@@ -500,14 +519,22 @@ impl Editor {
             Key::Char('e') => {
                 let mut p = (y, x);
                 for _ in 0..n {
-                    p = self.word_end_fwd(p);
+                    let next = self.word_end_fwd(p);
+                    if next == p {
+                        break;
+                    }
+                    p = next;
                 }
                 (p, Kind::Inclusive)
             }
             Key::Char('b') => {
                 let mut p = (y, x);
                 for _ in 0..n {
-                    p = self.word_start_back(p);
+                    let next = self.word_start_back(p);
+                    if next == p {
+                        break;
+                    }
+                    p = next;
                 }
                 (p, Kind::Exclusive)
             }
@@ -530,7 +557,8 @@ impl Editor {
             && (*c != '0' || self.count.is_some())
         {
             let d = *c as usize - '0' as usize;
-            self.count = Some(self.count.unwrap_or(0).saturating_mul(10).saturating_add(d));
+            self.count =
+                Some((self.count.unwrap_or(0).saturating_mul(10).saturating_add(d)).min(MAX_COUNT));
             return Outcome::None;
         }
         if *k == Key::Esc {
@@ -564,7 +592,7 @@ impl Editor {
             return Outcome::None;
         }
         let given = self.count.is_some() || self.op_count.is_some();
-        let n = self.count.take().unwrap_or(1) * self.op_count.take().unwrap_or(1);
+        let n = (self.count.take().unwrap_or(1) * self.op_count.take().unwrap_or(1)).min(MAX_COUNT);
         self.count_given = given.then_some(n);
         if let Some(op) = self.op {
             // Doubled operator: dd, cc, yy.
@@ -573,24 +601,22 @@ impl Editor {
                 let end = (self.cy + n - 1).min(self.last_line());
                 return self.operate(op, (self.cy, 0), (end, 0), Kind::Linewise, reg);
             }
-            if let Some((to, kind, _)) = self.motion(
-                &if op == 'c' && *k == Key::Char('w') {
-                    Key::Char('e')
-                } else {
-                    k.clone()
-                },
-                n,
-                Some(op),
-            ) {
+            // `cw` on a word changes to the end of that word (with a count, of the nth word),
+            // like `ce` but never past the word under the cursor; on a blank it acts like `dw`.
+            if op == 'c' && *k == Key::Char('w') && self.cls((self.cy, self.cx)) != 0 {
                 self.op = None;
-                // `cw` on a word changes to its end, like `ce`; on a blank it acts like `dw`.
-                let (to, kind) =
-                    if op == 'c' && *k == Key::Char('w') && self.cls((self.cy, self.cx)) == 0 {
-                        let (t, kd, _) = self.motion(k, n, Some('d')).unwrap();
-                        (t, kd)
-                    } else {
-                        (to, kind)
-                    };
+                let mut p = self.word_end_here((self.cy, self.cx));
+                for _ in 1..n {
+                    let next = self.word_end_fwd(p);
+                    if next == p {
+                        break;
+                    }
+                    p = next;
+                }
+                return self.operate(op, (self.cy, self.cx), p, Kind::Inclusive, reg);
+            }
+            if let Some((to, kind, _)) = self.motion(k, n, Some(op)) {
+                self.op = None;
                 return self.operate(op, (self.cy, self.cx), to, kind, reg);
             }
             self.op = None;
@@ -695,21 +721,19 @@ impl Editor {
             }
             Key::Char('u') => {
                 for _ in 0..n {
-                    if let Some(s) = self.undo.pop() {
-                        let cur = self.snapshot();
-                        self.redo.push(cur);
-                        self.restore(s);
-                    }
+                    let Some(s) = self.undo.pop() else { break };
+                    let cur = self.snapshot();
+                    self.redo.push(cur);
+                    self.restore(s);
                 }
                 Outcome::None
             }
             Key::Ctrl('r') => {
                 for _ in 0..n {
-                    if let Some(s) = self.redo.pop() {
-                        let cur = self.snapshot();
-                        self.undo.push(cur);
-                        self.restore(s);
-                    }
+                    let Some(s) = self.redo.pop() else { break };
+                    let cur = self.snapshot();
+                    self.undo.push(cur);
+                    self.restore(s);
                 }
                 Outcome::None
             }

@@ -328,3 +328,41 @@ fn c50_unreadable_file() {
     omt.wait_until(3, "the error", |_| status(&omt).contains(&want));
     assert!(!tab_bar(&omt).contains("secret.txt"));
 }
+
+/// One file is held by one tab even across workspaces, so two buffers can never overwrite each
+/// other's saves or recovery file.
+#[test]
+fn c45_a_file_open_in_another_workspace_is_shown_there() {
+    let env = Env::new();
+    std::fs::write(env.work().join("a.txt"), "base\n").unwrap();
+    let mut omt = start_in(&env);
+    omt.prefix("e");
+    wait_tree(&omt, 3.0, "the tree", |t| t.len() == 1);
+    omt.keys(&[b"\r"]);
+    omt.wait_until(3, "a.txt tab", |_| tab_bar(&omt).contains("a.txt"));
+    // A second workspace on the same directory, named "two".
+    omt.prefix("w");
+    omt.keys(&[b"n"]);
+    omt.wait_for("Workspace directory:", 3);
+    omt.keys(&[b"\r"]);
+    omt.wait_for("Workspace name:", 3);
+    omt.keys(&[b"\x15"]);
+    omt.send(b"two");
+    omt.keys(&[b"\r"]);
+    omt.wait_until(3, "workspace two", |_| status(&omt).ends_with(" two"));
+    omt.wait_until(3, "its shell", |_| !tab_bar(&omt).contains("a.txt"));
+    omt.prefix("e");
+    wait_tree(&omt, 3.0, "the tree", |t| t.len() == 1);
+    omt.keys(&[b"\r"]);
+    omt.wait_until(3, "back in work", |_| status(&omt).ends_with(" work"));
+    assert_eq!(
+        tab_bar(&omt).matches("a.txt").count(),
+        1,
+        "{}",
+        tab_bar(&omt)
+    );
+    omt.prefix("w");
+    std::thread::sleep(Duration::from_millis(200));
+    let t = omt.text();
+    assert!(t.contains("work (2)") && t.contains("two (1)"), "{t}");
+}

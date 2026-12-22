@@ -1072,13 +1072,15 @@ impl App {
         }
     }
 
-    /// Opens `path` in a file tab of the active workspace, or shows the tab that holds it.
+    /// Opens `path` in a file tab of the active workspace, or shows the tab that holds it, in
+    /// whichever workspace that is: one file is never held by two buffers, so no edit can be
+    /// lost to the other's save or recovery file.
     fn open_file(&mut self, path: PathBuf) {
         let held = self
             .model
-            .ws()
-            .tabs
+            .workspaces
             .iter()
+            .flat_map(|w| w.tabs.iter())
             .find(|t| t.kind == TabKind::File(path.clone()))
             .map(|t| t.id);
         if let Some(id) = held {

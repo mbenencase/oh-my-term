@@ -199,6 +199,16 @@ fn decode_csi(b: &[u8]) -> Step {
             if x == b'u' {
                 return Step::Event(key(kitty_key(params), raw), i + 1);
             }
+            // The kitty protocol reports a release of any key as event type 3 after the
+            // modifiers: `CSI 1;1:3A`.
+            let released = std::str::from_utf8(params)
+                .ok()
+                .and_then(|p| p.split(';').nth(1))
+                .and_then(|m| m.split(':').nth(1))
+                == Some("3");
+            if released {
+                return Step::Event(key(Key::Release, raw), i + 1);
+            }
             let first: Option<u32> = std::str::from_utf8(params)
                 .ok()
                 .and_then(|p| p.split(';').next())
@@ -294,6 +304,41 @@ fn kitty_key(params: &[u8]) -> Key {
     if alt { Key::Alt(c) } else { Key::Char(c) }
 }
 
+/// Which physical key a press or release is, so a release can be matched to its press.
+pub fn key_id(raw: &[u8]) -> Option<String> {
+    match raw {
+        [0x1b, b'[', rest @ .., f] => {
+            let params = std::str::from_utf8(rest).ok()?;
+            let first = params.split(';').next().unwrap_or("");
+            let first = first.split(':').next().unwrap_or("");
+            if *f == b'u' {
+                Some(format!("u{first}"))
+            } else {
+                let n = if first.is_empty() { "1" } else { first };
+                Some(format!("{}{n}", *f as char))
+            }
+        }
+        [0x1b, b'O', f] => Some(format!("{}1", *f as char)),
+        [0x1b] => Some("u27".into()),
+        [0x1b, rest @ ..] => key_id(rest),
+        [c @ 0x01..=0x1a] if *c != b'\r' && *c != b'\t' => Some(format!("u{}", b'a' + c - 1)),
+        _ => {
+            let s = std::str::from_utf8(raw).ok()?;
+            let mut chars = s.chars();
+            let c = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            let code = match c {
+                '\r' => 13,
+                '\x7f' => 127,
+                c => c.to_lowercase().next().unwrap_or(c) as u32,
+            };
+            Some(format!("u{code}"))
+        }
+    }
+}
+
 fn decode_plain(b: &[u8]) -> Step {
     let c = b[0];
     let k = match c {
@@ -350,6 +395,30 @@ mod tests {
         );
         let evs = p.feed(b"\x1b[13;2u");
         assert!(matches!(&evs[0], InputEvent::Key(k) if k.raw == b"\x1b[13;2u"));
+    }
+
+    #[test]
+    fn releases_match_their_press() {
+        let mut p = InputParser::new();
+        assert_eq!(
+            keys(&p.feed(b"\x1b[1;1:3A\x1b[3;1:3~")),
+            [Key::Release, Key::Release]
+        );
+        for (press, release) in [
+            (&b"c"[..], &b"\x1b[99;1:3u"[..]),
+            (b"C", b"\x1b[99:67;2:3u"),
+            (b"\r", b"\x1b[13;1:3u"),
+            (b"\x1b[A", b"\x1b[1;1:3A"),
+            (b"\x1bOA", b"\x1b[1;1:3A"),
+            (b"\x1b[3~", b"\x1b[3;1:3~"),
+            (b"\x03", b"\x1b[99;5:3u"),
+            (b"\x1b[13;2u", b"\x1b[13;2:3u"),
+            ("é".as_bytes(), b"\x1b[233;1:3u"),
+        ] {
+            assert_eq!(key_id(press), key_id(release), "{press:?}");
+            assert!(key_id(press).is_some());
+        }
+        assert_ne!(key_id(b"c"), key_id(b"\x1b[100;1:3u"));
     }
 
     #[test]
