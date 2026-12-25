@@ -10,7 +10,7 @@
 set -eu
 
 REPO=https://github.com/mbenencase/oh-my-term
-# The highest `rust-version` among the crates in Cargo.lock is 1.89.
+# Keep in step with `rust-version` in Cargo.toml.
 MIN_RUST_MINOR=89
 
 say() { printf '==> %s\n' "$*"; }
@@ -64,7 +64,8 @@ setup_cargo() {
         rustup toolchain install stable --profile minimal
     else
         say "Installing Rust with rustup (https://rustup.rs)"
-        # An older Rust from apt or Homebrew may stay; rustup would stop and ask about it.
+        # Without the variable, rustup prints an error about an older Rust from apt or Homebrew,
+        # then goes on.
         curl --proto '=https' --tlsv1.2 -fsSL https://sh.rustup.rs |
             RUSTUP_INIT_SKIP_PATH_CHECK=yes sh -s -- -y --profile minimal
         have rustup || die "rustup did not install"
