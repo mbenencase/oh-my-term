@@ -4,6 +4,10 @@
 
 `oh-my-term` is a terminal for the new AI era.
 
+## Context
+
+New to this repository? Start at `docs/README.md`: it links, level by level, to the decisions, the architecture and each area. Read only as deep as the task needs.
+
 ## Workflow
 
 1. When an issue is found, add it to GitHub describing the steps for reproduction.
