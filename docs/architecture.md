@@ -34,7 +34,7 @@ are the wiring.
 | `keys.rs` | `Router`: the single destination of every key, paste and mouse event given the focus; the `ctrl+b` command table; `HELP` | no |
 | `input.rs` | byte parser: CSI, SS3, Alt, UTF-8 split across reads, bracketed paste, kitty CSI-u keys and releases, SGR mouse; `key_id` | no |
 | `term.rs` | `Screen`: one tab's VT emulation (alacritty_terminal), scrollback of 10,000 lines, drawing the grid into a ratatui buffer, `modes()` the program asked for | no |
-| `pty.rs` | spawning a child in a PTY, resize, write, terminate (SIGHUP to the group, then kill), foreground job and cwd via `/proc` | yes |
+| `pty.rs` | spawning a child in a PTY, resize, write, terminate (SIGHUP to the group, then kill), foreground job and cwd via `/proc` (`pty/linux.rs`) or libproc (`pty/macos.rs`) | yes |
 | `claude.rs` | Claude tab state reducer, restart and notice rules, hook settings JSON, `omt hook`, the hook socket | the reducer has none; the hook and socket parts do |
 | `hostterm.rs` | entering and leaving raw mode and the alternate screen; panic-safe restore | yes |
 | `hostmodes.rs` | which kitty and mouse modes the host is in for the visible tab; encoding a host mouse event for the tab's program | no |

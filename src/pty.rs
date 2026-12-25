@@ -7,6 +7,16 @@ use anyhow::{Context, Result};
 use crossbeam_channel::Sender;
 use portable_pty::{Child, CommandBuilder, MasterPty, PtySize, native_pty_system};
 
+#[cfg(not(target_os = "macos"))]
+mod linux;
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(not(target_os = "macos"))]
+pub use linux::{process_cwd, process_name, session_jobs};
+#[cfg(target_os = "macos")]
+pub use macos::{process_cwd, process_name, session_jobs};
+
 pub type TabId = u64;
 
 pub enum PtyEvent {
@@ -137,59 +147,6 @@ impl Pty {
     }
 }
 
-/// Every process in the terminal session led by `leader` other than the leader itself:
-/// foreground, background and stopped jobs alike. Returns (pid, name), lowest pid first.
-pub fn session_jobs(leader: u32) -> Vec<(u32, String)> {
-    let mut out = vec![];
-    let Ok(dir) = std::fs::read_dir("/proc") else {
-        return out;
-    };
-    for e in dir.flatten() {
-        let Some(pid) = e.file_name().to_str().and_then(|s| s.parse::<u32>().ok()) else {
-            continue;
-        };
-        if pid == leader {
-            continue;
-        }
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        if let Some((name, sid)) = parse_stat(&stat)
-            && sid == leader
-        {
-            out.push((pid, name));
-        }
-    }
-    out.sort();
-    out
-}
-
-/// The command name and session id from a /proc/<pid>/stat line.
-fn parse_stat(stat: &str) -> Option<(String, u32)> {
-    let open = stat.find('(')?;
-    let close = stat.rfind(')')?;
-    let name = stat[open + 1..close].to_string();
-    // After ")": state ppid pgrp session ...
-    let mut f = stat[close + 1..].split_whitespace();
-    let _state = f.next()?;
-    let _ppid = f.next()?;
-    let _pgrp = f.next()?;
-    let sid = f.next()?.parse().ok()?;
-    Some((name, sid))
-}
-
-/// The short name of a process, from /proc.
-pub fn process_name(pid: u32) -> Option<String> {
-    std::fs::read_to_string(format!("/proc/{pid}/comm"))
-        .ok()
-        .map(|s| s.trim().to_string())
-}
-
-/// The working directory of a process, from /proc.
-pub fn process_cwd(pid: u32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/cwd")).ok()
-}
-
 /// Finds a program on PATH, as a shell would.
 pub fn which(program: &str) -> Option<PathBuf> {
     let path = std::env::var_os("PATH")?;
@@ -210,8 +167,30 @@ mod tests {
     use super::*;
 
     #[test]
-    fn stat_with_odd_names() {
-        let line = "1234 (my (odd) prog) S 1 1234 999 34816 1234 4194560";
-        assert_eq!(parse_stat(line), Some(("my (odd) prog".into(), 999)));
+    fn looks_up_a_live_process() {
+        let me = std::process::id();
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        assert_eq!(process_cwd(me), Some(cwd));
+        assert!(process_name(me).is_some_and(|n| !n.is_empty()));
+    }
+
+    #[test]
+    fn session_jobs_lists_the_others_in_the_session() {
+        let mut child = std::process::Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .unwrap();
+        let leader = unsafe { libc::getsid(0) } as u32;
+        let jobs = session_jobs(leader);
+        let _ = child.kill();
+        let _ = child.wait();
+        assert!(jobs.contains(&(child.id(), "sleep".into())), "{jobs:?}");
+        assert!(jobs.iter().all(|(pid, _)| *pid != leader));
+    }
+
+    /// Another user's process (`sudo ...`) is running work too, so it must have a name.
+    #[test]
+    fn names_a_process_of_another_user() {
+        assert!(process_name(1).is_some_and(|n| !n.is_empty()));
     }
 }

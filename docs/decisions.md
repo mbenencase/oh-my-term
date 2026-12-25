@@ -50,6 +50,8 @@ are in `plan.md` under `## Answers`.
   and is covered by `cargo test`. That covers key routing, close questions, the Claude state
   reducer, ordering, editor commands, save guards and host-mode transitions. `src/app.rs`
   wires these rules to I/O and should hold none of them.
+- **AD-007:** Linux and macOS are both supported. The OS-specific code is `src/pty/linux.rs` and
+  `src/pty/macos.rs`.
 
 ## Implementation decisions made during the build
 

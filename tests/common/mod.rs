@@ -33,7 +33,12 @@ impl Drop for Env {
 
 impl Env {
     pub fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        // macOS's own temp directory has a path too long for the status row.
+        let root = if cfg!(target_os = "macos") {
+            tempfile::tempdir_in("/tmp").unwrap()
+        } else {
+            tempfile::tempdir().unwrap()
+        };
         for d in ["home", "state", "run", "work"] {
             std::fs::create_dir_all(root.path().join(d)).unwrap();
         }
