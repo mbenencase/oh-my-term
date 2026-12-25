@@ -40,7 +40,8 @@ cargo fmt --check
 - **Input:** `send(bytes)`, `keys(&[groups])` (pauses between keys), `prefix("c")`, `line("cmd")`.
 - **Waits:** `wait_for(text, secs)`, `wait_until(secs, what, f)`, `wait_gone`, `wait_exit`,
   `ready()` (waits for `$`).
-  - A timeout prints omt's threads and what each is blocked in (`/proc/<pid>/task/*/wchan`).
+  - A timeout prints omt's threads and what each is blocked in (`/proc/<pid>/task/*/wchan`,
+    Linux only).
 - **Trace:** `wait_trace(&env, needle, n)` waits on omt's own trace log. Use it instead of the
   screen when the screen can be stale.
 - **Keeping traces:** `OMT_KEEP_TRACES=<dir>` keeps the trace of every failing test.
@@ -59,5 +60,6 @@ cargo fmt --check
 
 ## Speed budgets (release build)
 
-- First frame within 100 ms (c8).
+- First frame within 100 ms (c8). On macOS the first run after a build fails: the system scans a
+  new binary the first time it starts (~250 ms). Run the test binary again.
 - A 100 MB flood drained in about 3 s, with keys still answered (c20).

@@ -30,8 +30,8 @@ Each hook looks like this:
 { "type": "command", "command": "<path to omt>", "args": ["hook"], "timeout": 2, "onFailure": "continue" }
 ```
 
-- **omt's path:** taken from `/proc/self/exe`, with any ` (deleted)` suffix stripped, so a rebuilt
-  binary still works.
+- **omt's path:** taken from `std::env::current_exe`, with any ` (deleted)` suffix stripped, so
+  a rebuilt binary still works.
 - **Nothing written to disk:** AD-004 forbids writing to `~/.claude` or `.claude/`.
   `tests/s4_claude.rs::c31` hashes those trees before and after a run to check it.
 

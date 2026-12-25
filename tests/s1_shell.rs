@@ -41,6 +41,9 @@ fn c2_keys_reach_the_shell_unchanged_except_the_prefix() {
     std::thread::sleep(Duration::from_millis(300));
     omt.keys(&[b"\x02", b"\x02", b"\r", b"\x04"]);
     omt.wait_for("002", 5);
+    if cfg!(target_os = "macos") {
+        return; // its bash 3.2 has no bracketed paste
+    }
     // A bracketed paste of three lines arrives as one paste: bash with bracketed paste on
     // does not run them until Enter.
     omt.send(b"\x1b[200~echo p1\recho p2\recho p3\x1b[201~");

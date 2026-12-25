@@ -2,6 +2,8 @@
 name = "oh-my-term"
 version = "0.1.0"
 edition = "2024"
+# The highest among the crates in Cargo.lock. Keep in step with install.sh.
+rust-version = "1.89"
 
 [dependencies]
 alacritty_terminal = "0.26"

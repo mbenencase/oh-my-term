@@ -76,7 +76,11 @@ fn c39_c40_quit_and_come_back() {
     omt.wait_exit(5);
     let saved = layout(&env);
     assert_eq!(saved["version"], 1);
-    assert_eq!(saved["workspaces"][0]["tabs"][0]["cwd"], "/tmp");
+    let tmp = std::path::Path::new("/tmp").canonicalize().unwrap(); // a symlink on macOS
+    assert_eq!(
+        saved["workspaces"][0]["tabs"][0]["cwd"],
+        tmp.to_str().unwrap()
+    );
     assert_eq!(saved["workspaces"][0]["tabs"][2]["kind"], "claude");
     assert_eq!(saved["workspaces"][0]["tabs"][2]["has_conversation"], true);
     assert_eq!(saved["workspaces"][0]["active_tab"], 0);
@@ -88,7 +92,7 @@ fn c39_c40_quit_and_come_back() {
     let t = omt.wait_for("Workspaces", 3);
     assert!(t.contains("work (3)"), "{t}");
     omt.line("pwd");
-    omt.wait_for("│/tmp\n", 5);
+    omt.wait_for(&format!("│{}\n", tmp.display()), 5);
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         std::fs::read_to_string(&log).unwrap().lines().count(),
