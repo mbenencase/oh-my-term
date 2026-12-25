@@ -4,8 +4,8 @@ Start here. Each level links to the next one down; read only as deep as your tas
 
 ## Level 0: what this is (30 seconds)
 
-`oh-my-term` builds one Linux binary, `omt`: a terminal UI that runs **inside** your terminal
-(WezTerm, the author's terminal). It gives you tabs of shells and Claude Code sessions, grouped
+`oh-my-term` builds one binary for Linux and macOS, `omt`: a terminal UI that runs **inside** your
+terminal (WezTerm, the author's terminal). It gives you tabs of shells and Claude Code sessions, grouped
 into workspaces in a sidebar, with each Claude session's state shown live (working, needs you,
 idle, done, ended). It also has a file tree and a built-in Vim-like editor. Every command sits
 behind the `ctrl+b` prefix. Quitting ends every process; only the layout (workspaces and tabs) is
@@ -24,6 +24,7 @@ tests in `tests/` can import its modules.
 | work on keys, the prefix, mouse or the host terminal's modes | [input-and-keys.md](input-and-keys.md) |
 | work on the file tree, the file view or the editor | [files-and-editor.md](files-and-editor.md) |
 | touch anything written to disk (layout, recovery files, lock) | [persistence.md](persistence.md) |
+| install it, or change how it is installed | [../README.md](../README.md#install), `install.sh` |
 | run or write tests | [testing.md](testing.md) |
 | commit, branch, open a PR, or plan a new feature | [workflow.md](workflow.md) |
 
